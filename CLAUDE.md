@@ -90,6 +90,10 @@ RiskStream/
 - **Phase 1 ✅** — Synthetic transaction generator (500k transactions, calibrated fraud
   distributions), PostgreSQL schema + ingestion loader, Docker Compose (Postgres + Redis),
   idempotent batch insertion, full test suite passing.
+- **Phase 2 ✅** — Offline feature pipeline (point-in-time correct, 500k rows → Parquet in
+  ~1s), online Redis pipeline (sorted-set rolling aggregates, pipelined commands, 48h TTL),
+  shared feature registry preventing training/serving skew, merchant fraud rate lookup table,
+  feature parity verified (offline == online within 1e-6), latency benchmark passing (< 5ms).
 
 ## Known Decisions + Reasons (Do Not Revisit These)
 - Synthetic data calibrated to Kaggle CC fraud statistics — not piped directly to avoid

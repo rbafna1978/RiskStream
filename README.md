@@ -1,8 +1,25 @@
 # RiskStream
 
-End-to-end real-time transaction fraud detection system.
+End-to-end real-time transaction fraud detection system built as a portfolio project
+demonstrating production ML engineering depth.
 
-## Phase 1 — Synthetic Data Generation + PostgreSQL Ingestion
+**Stack:** Python 3.11 · PostgreSQL · Redis · XGBoost · FastAPI · Docker Compose
+
+---
+
+## Project Status
+
+| Phase | What was built | Status |
+|-------|---------------|--------|
+| 1 | Synthetic data generator, PostgreSQL schema, idempotent ingestion loader | ✅ Complete |
+| 2 | Offline feature pipeline (Parquet), online Redis aggregates, shared feature registry | ✅ Complete |
+| 3 | Model training (XGBoost + Isolation Forest), MLflow tracking, Platt calibration | 🔜 Upcoming |
+| 4 | FastAPI inference endpoint, shadow deployment, hot model reload | 🔜 Upcoming |
+| 5 | PSI drift detection, automated retraining trigger, Prometheus metrics | 🔜 Upcoming |
+
+---
+
+## Quick Start
 
 ### Prerequisites
 
@@ -13,32 +30,137 @@ End-to-end real-time transaction fraud detection system.
 
 ```bash
 # Install dependencies
-pip install -r requirements.txt
+.venv/bin/pip install -r requirements.txt   # or: python3.11 -m venv .venv && pip install -r requirements.txt
 
 # Start Postgres and Redis
 docker compose up -d
 
-# Wait for Postgres to be healthy, then run ingestion
-python -m ingestion.loader
+# Load 500k synthetic transactions
+.venv/bin/python -m ingestion.loader
+
+# Compute merchant fraud rate statistics
+.venv/bin/python -m features.offline.compute_merchant_stats
+
+# Build the training feature dataset (→ data/features/training_features.parquet)
+.venv/bin/python -m features.offline.pipeline
 ```
+
+### Run all tests
+
+```bash
+.venv/bin/python -m pytest tests/ -v
+```
+
+---
+
+## Phase 1 — Synthetic Data Generation + Ingestion
+
+Generates 500,000 synthetic credit card transactions calibrated to real-world fraud
+distribution statistics (Kaggle ULB dataset parameters — dataset itself not used).
+
+Key properties:
+- **0.172% fraud rate** matching real-world class imbalance
+- **Log-normal amount distributions** — fraud skews lower than legitimate (real fraud behaviour)
+- **Realistic hourly volume curve** — low 2–5 am, twin peaks at noon and 6 pm
+- **Per-card spending profiles** — each of 10,000 cards has a stable mean amount and preferred
+  merchant categories, making velocity features meaningful
+- **Deterministic** given a random seed; idempotent insertion via `ON CONFLICT DO NOTHING`
 
 ### Verify
 
 ```sql
--- Connect: psql postgresql://riskstream:riskstream@localhost:5432/riskstream
+-- psql postgresql://riskstream:riskstream@localhost:5432/riskstream
 
-SELECT COUNT(*)                          FROM transactions;          -- 500000
-SELECT AVG(is_fraud::int)                FROM transactions;          -- ~0.00172
-SELECT MIN(timestamp), MAX(timestamp)    FROM transactions;
+SELECT COUNT(*)                        FROM transactions;        -- 500000
+SELECT AVG(is_fraud::int)              FROM transactions;        -- ~0.00172
+SELECT MIN(timestamp), MAX(timestamp)  FROM transactions;
+-- Zero duplicates:
 SELECT COUNT(*) FROM (
   SELECT transaction_id, COUNT(*) FROM transactions GROUP BY 1 HAVING COUNT(*) > 1
-) d;                                                                  -- 0 (no dupes)
+) d;
 ```
 
-### Run tests
+---
+
+## Phase 2 — Feature Engineering Pipeline
+
+Two fully wired feature pipelines that share a single source of truth
+(`features/feature_definitions.py`) to eliminate training/serving skew.
+
+### Features (13 total)
+
+| Feature | Type | Source |
+|---------|------|--------|
+| `amount_log` | float | Transaction (log1p of amount) |
+| `hour_of_day` | int | Transaction (0–23) |
+| `day_of_week` | int | Transaction (0–6) |
+| `is_weekend` | bool | Transaction |
+| `amount_to_limit_ratio` | float | Transaction ÷ card credit limit |
+| `tx_count_1h` | int | Card rolling — last 1 h |
+| `tx_count_24h` | int | Card rolling — last 24 h |
+| `tx_amount_sum_1h` | float | Card rolling — last 1 h |
+| `tx_amount_avg_24h` | float | Card rolling — last 24 h |
+| `tx_amount_std_24h` | float | Card rolling — last 24 h (0.0 if ≤ 1 tx) |
+| `time_since_last_tx` | float | Card rolling — seconds since last tx |
+| `merchant_fraud_rate_historical` | float | Merchant lookup table (offline only) |
+| `merchant_tx_count_24h` | int | Merchant rolling — last 24 h |
+
+### Offline pipeline
+
+Produces a **point-in-time correct** training dataset — rolling aggregates for each
+transaction use only transactions with strictly earlier timestamps (no label leakage).
+Uses bisect-based sliding windows over sorted per-card histories; processes 500k rows in
+under 2 seconds.
 
 ```bash
-pytest tests/ -v
+.venv/bin/python -m features.offline.compute_merchant_stats   # populate merchant_features
+.venv/bin/python -m features.offline.pipeline                 # → data/features/training_features.parquet
 ```
 
-Generator tests run without a database. Ingestion tests require the docker-compose stack to be up (`TEST_DATABASE_URL` env var can override the default connection).
+### Online pipeline
+
+Maintains rolling state in Redis using sorted sets (score = unix timestamp).
+All feature reads are a single pipeline round-trip; median latency < 5 ms.
+Keys expire after 48 hours automatically.
+
+```python
+from features.online.pipeline import OnlinePipeline
+
+pipeline = OnlinePipeline()
+
+# After each new transaction arrives:
+pipeline.update_card_aggregates(transaction)
+pipeline.update_merchant_aggregates(transaction)
+
+# At inference time (before updating):
+card_feats     = pipeline.get_card_features(card_id, timestamp)
+merchant_feats = pipeline.get_merchant_features(merchant_id, timestamp)
+```
+
+### Feature parity guarantee
+
+The test suite includes a mandatory parity test that feeds the same transaction sequence
+through both pipelines and asserts all shared rolling features match within 1e-6.
+
+---
+
+## Repository Structure
+
+```
+RiskStream/
+├── config/settings.py              # All config via pydantic-settings
+├── data/
+│   ├── generator/                  # Synthetic transaction simulator
+│   └── features/                   # Pipeline output (training_features.parquet)
+├── db/
+│   ├── models.py                   # SQLAlchemy ORM models
+│   ├── session.py                  # DB session management
+│   └── migrations/                 # init.sql + 002_merchant_features.sql
+├── ingestion/loader.py             # Idempotent batch ingestion
+├── features/
+│   ├── feature_definitions.py      # Shared feature registry (single source of truth)
+│   ├── offline/pipeline.py         # Batch Parquet pipeline
+│   ├── offline/compute_merchant_stats.py
+│   └── online/pipeline.py          # Redis rolling aggregates
+└── tests/                          # pytest suite (48 tests, all passing)
+```

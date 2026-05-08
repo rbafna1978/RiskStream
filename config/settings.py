@@ -20,5 +20,9 @@ class Settings(BaseSettings):
     date_range_start: str = (date.today() - timedelta(days=90)).isoformat()
     date_range_end: str = date.today().isoformat()
 
+    # Feature pipeline
+    features_output_dir: str = "data/features"
+    redis_key_ttl_seconds: int = 48 * 3600  # 48 hours
+
 
 settings = Settings()
