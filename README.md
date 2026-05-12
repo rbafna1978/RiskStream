@@ -85,39 +85,6 @@ SELECT COUNT(*) FROM (
 
 ---
 
-## Phase 3 — Model Training + MLflow
-
-XGBoost + Isolation Forest ensemble trained on the 500k-row Parquet feature dataset, with
-Platt calibration so output scores are true probabilities.
-
-**Results:**
-
-| Metric | Value |
-|--------|-------|
-| PR-AUC | 0.9588 |
-| ROC-AUC | 0.9999 |
-| Best F1 | 0.8978 (threshold = 0.76) |
-| F1 @ 0.5 | 0.8901 |
-
-**Pipeline steps:**
-1. Feature selector validates all 13 features, fills nulls with column median
-2. Stratified 80/20 train/test split preserving 0.172% fraud rate
-3. Isolation Forest (contamination=0.002) adds `anomaly_score` as a 14th feature
-4. XGBoost with `scale_pos_weight=581` and early stopping (stopped at iteration 71)
-5. Platt calibration on held-out test set
-6. Full evaluation suite — PR-AUC, ROC-AUC, F1 sweep, confusion matrices
-7. MLflow experiment logged + model registered as `riskstream-fraud-detector` v1
-
-**Top feature by importance:** `amount_to_limit_ratio` (97.9%) — fraud transactions are
-generated at 20–95% of the card's credit limit, making this feature highly discriminative.
-
-```bash
-# Train and register (MLflow UI at http://localhost:5001)
-.venv/bin/python -m models.training.train
-```
-
----
-
 ## Phase 2 — Feature Engineering Pipeline
 
 Two fully wired feature pipelines that share a single source of truth
@@ -177,6 +144,39 @@ merchant_feats = pipeline.get_merchant_features(merchant_id, timestamp)
 
 The test suite includes a mandatory parity test that feeds the same transaction sequence
 through both pipelines and asserts all shared rolling features match within 1e-6.
+
+---
+
+## Phase 3 — Model Training + MLflow
+
+XGBoost + Isolation Forest ensemble trained on the 500k-row Parquet feature dataset, with
+Platt calibration so output scores are true probabilities.
+
+**Results:**
+
+| Metric | Value |
+|--------|-------|
+| PR-AUC | 0.9588 |
+| ROC-AUC | 0.9999 |
+| Best F1 | 0.8978 (threshold = 0.76) |
+| F1 @ 0.5 | 0.8901 |
+
+**Pipeline steps:**
+1. Feature selector validates all 13 features, fills nulls with column median
+2. Stratified 80/20 train/test split preserving 0.172% fraud rate
+3. Isolation Forest (contamination=0.002) adds `anomaly_score` as a 14th feature
+4. XGBoost with `scale_pos_weight=581` and early stopping (stopped at iteration 71)
+5. Platt calibration on held-out test set
+6. Full evaluation suite — PR-AUC, ROC-AUC, F1 sweep, confusion matrices
+7. MLflow experiment logged + model registered as `riskstream-fraud-detector` v1
+
+**Top feature by importance:** `amount_to_limit_ratio` (97.9%) — fraud transactions are
+generated at 20–95% of the card's credit limit, making this feature highly discriminative.
+
+```bash
+# Train and register (MLflow UI at http://localhost:5001)
+.venv/bin/python -m models.training.train
+```
 
 ---
 
