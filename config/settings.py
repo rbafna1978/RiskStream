@@ -24,5 +24,9 @@ class Settings(BaseSettings):
     features_output_dir: str = "data/features"
     redis_key_ttl_seconds: int = 48 * 3600  # 48 hours
 
+    # MLflow
+    mlflow_tracking_uri: str = "http://localhost:5001"
+    mlflow_experiment_name: str = "riskstream-fraud-detection"
+
 
 settings = Settings()

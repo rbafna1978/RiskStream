@@ -20,8 +20,9 @@ from data.generator.distributions import (
     CARD_TYPES,
     COUNTRIES,
     CREDIT_LIMITS,
-    FRAUD_AMOUNT_MU,
-    FRAUD_AMOUNT_SIGMA,
+    FRAUD_HOURLY_WEIGHTS,
+    FRAUD_LIMIT_FRACTION_MU,
+    FRAUD_LIMIT_FRACTION_SIGMA,
     FRAUD_RATE,
     HOURLY_WEIGHTS,
     LEGIT_AMOUNT_MU,
@@ -188,6 +189,16 @@ class TransactionSimulator:
         # Sample timestamps via hourly weight CDF
         timestamps = self._sample_timestamps(n, start_dt, total_seconds)
 
+        # Resample hours for fraud transactions: night-concentrated (makes hour_of_day predictive)
+        fraud_hourly = np.array(FRAUD_HOURLY_WEIGHTS, dtype=float)
+        fraud_hourly /= fraud_hourly.sum()
+        fraud_indices = np.where(is_fraud_arr)[0]
+        if len(fraud_indices) > 0:
+            fraud_hours = self._rng.choice(24, size=len(fraud_indices), p=fraud_hourly)
+            for j, idx in enumerate(fraud_indices):
+                ts = timestamps[idx]
+                timestamps[idx] = ts.replace(hour=int(fraud_hours[j]))
+
         txns: list[TransactionRecord] = []
         for i in range(n):
             card = self._cards[card_indices[i]]
@@ -233,7 +244,12 @@ class TransactionSimulator:
 
     def _sample_amount(self, card: CardProfile, is_fraud: bool) -> float:
         if is_fraud:
-            raw = float(np.exp(self._rng.normal(FRAUD_AMOUNT_MU, FRAUD_AMOUNT_SIGMA)))
+            # High fraction of card's credit limit — makes amount_to_limit_ratio predictive
+            fraction = float(np.clip(
+                self._rng.normal(FRAUD_LIMIT_FRACTION_MU, FRAUD_LIMIT_FRACTION_SIGMA),
+                0.20, 0.95,
+            ))
+            raw = card.credit_limit * fraction
         else:
             # Use card's own spending profile to maintain consistency
             raw = float(np.exp(self._rng.normal(

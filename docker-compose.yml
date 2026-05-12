@@ -30,6 +30,25 @@ services:
       timeout: 5s
       retries: 10
 
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v3.12.0
+    container_name: riskstream_mlflow
+    command: >
+      mlflow server
+      --host 0.0.0.0
+      --port 5000
+      --backend-store-uri sqlite:////mlflow/backend/mlflow.db
+      --artifacts-destination /mlflow/artifacts
+      --default-artifact-root mlflow-artifacts:/
+      --serve-artifacts
+    ports:
+      - "5001:5000"
+    volumes:
+      - mlflow_artifacts:/mlflow/artifacts
+      - mlflow_backend:/mlflow/backend
+
 volumes:
   postgres_data:
   redis_data:
+  mlflow_artifacts:
+  mlflow_backend:

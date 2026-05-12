@@ -13,9 +13,10 @@ FRAUD_RATE: float = 0.00172  # ~0.172% per Kaggle ULB dataset
 LEGIT_AMOUNT_MU: float = 3.15   # exp(3.15) ≈ $23
 LEGIT_AMOUNT_SIGMA: float = 1.45
 
-# Fraud: skews lower — most fraud amounts are modest to avoid triggering alerts
-FRAUD_AMOUNT_MU: float = 2.30   # exp(2.30) ≈ $10
-FRAUD_AMOUNT_SIGMA: float = 1.20
+# Fraud: high relative to the card's own credit limit (amount_to_limit_ratio signal)
+# Sampled as a fraction of the card's credit limit: median ~60%, range 20-95%
+FRAUD_LIMIT_FRACTION_MU: float = 0.60
+FRAUD_LIMIT_FRACTION_SIGMA: float = 0.18
 
 # Maximum plausible transaction amount (cap outliers)
 MAX_AMOUNT: float = 25_000.0
@@ -47,6 +48,34 @@ HOURLY_WEIGHTS: list[float] = [
     0.040,  # 21
     0.028,  # 22
     0.016,  # 23
+]
+
+# Fraud hourly weights: concentrated 0am-5am (cardholder asleep, delayed detection)
+FRAUD_HOURLY_WEIGHTS: list[float] = [
+    0.100,  # 0
+    0.100,  # 1
+    0.100,  # 2
+    0.100,  # 3
+    0.100,  # 4
+    0.100,  # 5
+    0.021,  # 6
+    0.021,  # 7
+    0.021,  # 8
+    0.021,  # 9
+    0.021,  # 10
+    0.021,  # 11
+    0.021,  # 12
+    0.021,  # 13
+    0.021,  # 14
+    0.021,  # 15
+    0.021,  # 16
+    0.021,  # 17
+    0.025,  # 18
+    0.025,  # 19
+    0.025,  # 20
+    0.025,  # 21
+    0.025,  # 22
+    0.025,  # 23
 ]
 
 MERCHANT_CATEGORIES: list[tuple[str, float]] = [
