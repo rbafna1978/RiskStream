@@ -13,7 +13,7 @@ demonstrating production ML engineering depth.
 |-------|---------------|--------|
 | 1 | Synthetic data generator, PostgreSQL schema, idempotent ingestion loader | ✅ Complete |
 | 2 | Offline feature pipeline (Parquet), online Redis aggregates, shared feature registry | ✅ Complete |
-| 3 | Model training (XGBoost + Isolation Forest), MLflow tracking, Platt calibration | 🔜 Upcoming |
+| 3 | Model training (XGBoost + Isolation Forest), MLflow tracking, Platt calibration | ✅ Complete |
 | 4 | FastAPI inference endpoint, shadow deployment, hot model reload | 🔜 Upcoming |
 | 5 | PSI drift detection, automated retraining trigger, Prometheus metrics | 🔜 Upcoming |
 
@@ -32,7 +32,7 @@ demonstrating production ML engineering depth.
 # Install dependencies
 .venv/bin/pip install -r requirements.txt   # or: python3.11 -m venv .venv && pip install -r requirements.txt
 
-# Start Postgres and Redis
+# Start Postgres, Redis, and MLflow
 docker compose up -d
 
 # Load 500k synthetic transactions
@@ -43,6 +43,9 @@ docker compose up -d
 
 # Build the training feature dataset (→ data/features/training_features.parquet)
 .venv/bin/python -m features.offline.pipeline
+
+# Train and register the fraud detection model
+.venv/bin/python -m models.training.train
 ```
 
 ### Run all tests
@@ -78,6 +81,39 @@ SELECT MIN(timestamp), MAX(timestamp)  FROM transactions;
 SELECT COUNT(*) FROM (
   SELECT transaction_id, COUNT(*) FROM transactions GROUP BY 1 HAVING COUNT(*) > 1
 ) d;
+```
+
+---
+
+## Phase 3 — Model Training + MLflow
+
+XGBoost + Isolation Forest ensemble trained on the 500k-row Parquet feature dataset, with
+Platt calibration so output scores are true probabilities.
+
+**Results:**
+
+| Metric | Value |
+|--------|-------|
+| PR-AUC | 0.9588 |
+| ROC-AUC | 0.9999 |
+| Best F1 | 0.8978 (threshold = 0.76) |
+| F1 @ 0.5 | 0.8901 |
+
+**Pipeline steps:**
+1. Feature selector validates all 13 features, fills nulls with column median
+2. Stratified 80/20 train/test split preserving 0.172% fraud rate
+3. Isolation Forest (contamination=0.002) adds `anomaly_score` as a 14th feature
+4. XGBoost with `scale_pos_weight=581` and early stopping (stopped at iteration 71)
+5. Platt calibration on held-out test set
+6. Full evaluation suite — PR-AUC, ROC-AUC, F1 sweep, confusion matrices
+7. MLflow experiment logged + model registered as `riskstream-fraud-detector` v1
+
+**Top feature by importance:** `amount_to_limit_ratio` (97.9%) — fraud transactions are
+generated at 20–95% of the card's credit limit, making this feature highly discriminative.
+
+```bash
+# Train and register (MLflow UI at http://localhost:5001)
+.venv/bin/python -m models.training.train
 ```
 
 ---
@@ -162,5 +198,13 @@ RiskStream/
 │   ├── offline/pipeline.py         # Batch Parquet pipeline
 │   ├── offline/compute_merchant_stats.py
 │   └── online/pipeline.py          # Redis rolling aggregates
-└── tests/                          # pytest suite (48 tests, all passing)
+├── models/
+│   ├── training/
+│   │   ├── feature_selector.py     # Parquet loader + validation
+│   │   ├── calibration.py          # Platt scaling wrapper
+│   │   ├── evaluator.py            # PR-AUC, ROC-AUC, confusion matrices
+│   │   └── train.py                # Full training pipeline entrypoint
+│   └── serving/
+│       └── loader.py               # MLflow model loader (cached)
+└── tests/                          # pytest suite (62 tests, all passing)
 ```
