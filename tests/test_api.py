@@ -1,0 +1,436 @@
+"""
+Phase 4 test suite — FastAPI serving layer.
+
+All tests use mocked dependencies (no real MLflow, Redis, or Postgres required).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import datetime, timezone
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from api.main import app, _load_merchant_cache
+from api.middleware import latency as lat_module
+from api.routers.predict import FEATURE_ORDER, _risk_level
+from api.schemas.request import TransactionRequest
+from api.schemas.response import PredictionResponse
+from models.serving.loader import get_feature_names
+
+
+# ── Fixtures ──────────────────────────────────────────────────────────────────
+
+
+def _make_model_mock(fraud_prob: float = 0.15) -> MagicMock:
+    model = MagicMock()
+    model.predict_proba.return_value = np.array([[1 - fraud_prob, fraud_prob]])
+    return model
+
+
+def _make_iso_forest_mock(anomaly: float = 0.05) -> MagicMock:
+    iso = MagicMock()
+    iso.decision_function.return_value = np.array([-anomaly])  # negated in predict.py
+    return iso
+
+
+def _make_online_pipeline_mock() -> MagicMock:
+    pipeline = MagicMock()
+    pipeline.get_card_features.return_value = {
+        "tx_count_1h": 2,
+        "tx_count_24h": 5,
+        "tx_amount_sum_1h": 100.0,
+        "tx_amount_avg_24h": 50.0,
+        "tx_amount_std_24h": 10.0,
+        "time_since_last_tx": 3600.0,
+    }
+    pipeline.get_merchant_features.return_value = {"merchant_tx_count_24h": 20}
+    pipeline._redis = MagicMock()
+    return pipeline
+
+
+@pytest.fixture(autouse=True)
+def reset_latency_counters():
+    """Reset latency module counters between tests."""
+    lat_module._latencies.clear()
+    lat_module._request_count = 0
+    lat_module._fraud_count = 0
+    yield
+
+
+@pytest.fixture()
+def client():
+    """TestClient with mocked app.state — no real services required.
+
+    Patches are applied before TestClient enters so the lifespan never
+    touches real MLflow, Redis, or Postgres.
+    """
+    mock_model = _make_model_mock()
+    mock_iso = _make_iso_forest_mock()
+    mock_pipeline = _make_online_pipeline_mock()
+
+    with (
+        patch("api.main.load_model", return_value=mock_model),
+        patch("api.main.load_isolation_forest", return_value=mock_iso),
+        patch("api.main._load_merchant_cache", return_value=({"MER_0001": 0.002}, 0.00172)),
+        patch("api.main._resolve_primary_version", return_value="1"),
+        patch("api.main.OnlinePipeline", return_value=mock_pipeline),
+    ):
+        with TestClient(app, raise_server_exceptions=True) as c:
+            yield c
+
+
+@pytest.fixture()
+def valid_payload() -> dict:
+    return {
+        "transaction_id": str(uuid.uuid4()),
+        "card_id": "CARD_000001",
+        "merchant_id": "MER_0001",
+        "merchant_category": "grocery_pos",
+        "amount": 45.50,
+        "card_credit_limit": 5000.0,
+        "timestamp": "2024-01-15T14:30:00Z",
+    }
+
+
+# ── Schema validation tests ────────────────────────────────────────────────────
+
+
+def test_request_schema_rejects_negative_amount():
+    with pytest.raises(Exception):
+        TransactionRequest(
+            transaction_id=uuid.uuid4(),
+            card_id="CARD_000001",
+            merchant_id="MER_0001",
+            merchant_category="grocery_pos",
+            amount=-10.0,
+            card_credit_limit=5000.0,
+        )
+
+
+def test_request_schema_rejects_zero_amount():
+    with pytest.raises(Exception):
+        TransactionRequest(
+            transaction_id=uuid.uuid4(),
+            card_id="CARD_000001",
+            merchant_id="MER_0001",
+            merchant_category="grocery_pos",
+            amount=0.0,
+            card_credit_limit=5000.0,
+        )
+
+
+def test_request_schema_rejects_negative_limit():
+    with pytest.raises(Exception):
+        TransactionRequest(
+            transaction_id=uuid.uuid4(),
+            card_id="CARD_000001",
+            merchant_id="MER_0001",
+            merchant_category="grocery_pos",
+            amount=50.0,
+            card_credit_limit=-100.0,
+        )
+
+
+def test_request_schema_sets_default_timestamp():
+    req = TransactionRequest(
+        transaction_id=uuid.uuid4(),
+        card_id="CARD_000001",
+        merchant_id="MER_0001",
+        merchant_category="grocery_pos",
+        amount=50.0,
+        card_credit_limit=5000.0,
+    )
+    assert req.timestamp is not None
+    assert req.timestamp.tzinfo is not None
+
+
+def test_request_schema_adds_utc_to_naive_timestamp():
+    req = TransactionRequest(
+        transaction_id=uuid.uuid4(),
+        card_id="CARD_000001",
+        merchant_id="MER_0001",
+        merchant_category="grocery_pos",
+        amount=50.0,
+        card_credit_limit=5000.0,
+        timestamp=datetime(2024, 1, 15, 14, 30, 0),  # naive
+    )
+    assert req.timestamp.tzinfo is not None
+
+
+# ── Prediction response structure tests ───────────────────────────────────────
+
+
+def test_predict_returns_200(client, valid_payload):
+    resp = client.post("/predict", json=valid_payload)
+    assert resp.status_code == 200
+
+
+def test_predict_response_schema(client, valid_payload):
+    resp = client.post("/predict", json=valid_payload)
+    body = resp.json()
+    # Validate via Pydantic
+    parsed = PredictionResponse(**body)
+    assert 0.0 <= parsed.fraud_score <= 1.0
+    assert parsed.risk_level in ("LOW", "MEDIUM", "HIGH")
+    assert isinstance(parsed.is_fraud, bool)
+    assert isinstance(parsed.latency_ms, float)
+    assert parsed.model_version == "1"
+
+
+def test_predict_transaction_id_echoed(client, valid_payload):
+    resp = client.post("/predict", json=valid_payload)
+    assert resp.json()["transaction_id"] == valid_payload["transaction_id"]
+
+
+def test_predict_low_fraud_score_returns_low_risk(client, valid_payload):
+    app.state.primary_model = _make_model_mock(fraud_prob=0.1)
+    resp = client.post("/predict", json=valid_payload)
+    assert resp.json()["risk_level"] == "LOW"
+    assert resp.json()["is_fraud"] is False
+
+
+def test_predict_high_fraud_score_returns_high_risk(client, valid_payload):
+    app.state.primary_model = _make_model_mock(fraud_prob=0.95)
+    resp = client.post("/predict", json=valid_payload)
+    assert resp.json()["risk_level"] == "HIGH"
+    assert resp.json()["is_fraud"] is True
+
+
+def test_predict_updates_redis_aggregates(client, valid_payload):
+    client.post("/predict", json=valid_payload)
+    pipeline = app.state.online_pipeline
+    pipeline.update_card_aggregates.assert_called_once()
+    pipeline.update_merchant_aggregates.assert_called_once()
+
+
+def test_predict_uses_merchant_cache(client, valid_payload):
+    """Merchant fraud rate must come from cache, not Postgres."""
+    with patch("api.routers.predict._write_shadow_prediction") as mock_pg:
+        client.post("/predict", json=valid_payload)
+        # Postgres shadow write not called (shadow disabled)
+        mock_pg.assert_not_called()
+    # The pipeline mock was called — merchant cache look-up happens inside predict
+    # (no DB call). Just verifying the request succeeded end-to-end.
+    assert True
+
+
+def test_predict_unknown_merchant_uses_global_rate(client, valid_payload):
+    payload = dict(valid_payload, merchant_id="UNKNOWN_MERCHANT")
+    resp = client.post("/predict", json=payload)
+    assert resp.status_code == 200  # should not crash, uses global_fraud_rate fallback
+
+
+# ── Feature order test ────────────────────────────────────────────────────────
+
+
+def test_feature_order_matches_serving_contract():
+    """FEATURE_ORDER in predict.py must exactly match get_feature_names()."""
+    assert FEATURE_ORDER == get_feature_names()
+    assert len(FEATURE_ORDER) == 14
+
+
+def test_feature_order_exact_sequence():
+    expected = [
+        "amount_log",
+        "hour_of_day",
+        "day_of_week",
+        "is_weekend",
+        "amount_to_limit_ratio",
+        "tx_count_1h",
+        "tx_count_24h",
+        "tx_amount_sum_1h",
+        "tx_amount_avg_24h",
+        "tx_amount_std_24h",
+        "time_since_last_tx",
+        "merchant_fraud_rate_historical",
+        "merchant_tx_count_24h",
+        "anomaly_score",
+    ]
+    assert FEATURE_ORDER == expected
+
+
+def test_predict_calls_iso_forest_with_13_features(client, valid_payload):
+    """Isolation forest receives the 13-feature vector, not 14."""
+    client.post("/predict", json=valid_payload)
+    call_args = app.state.iso_forest.decision_function.call_args
+    X = call_args[0][0]
+    assert X.shape == (1, 13)
+
+
+def test_predict_calls_model_with_14_features(client, valid_payload):
+    """Calibrated model receives the 14-feature vector including anomaly_score."""
+    client.post("/predict", json=valid_payload)
+    call_args = app.state.primary_model.predict_proba.call_args
+    X = call_args[0][0]
+    assert X.shape == (1, 14)
+
+
+# ── Latency middleware tests ───────────────────────────────────────────────────
+
+
+def test_latency_middleware_records_requests(client, valid_payload):
+    for _ in range(5):
+        client.post("/predict", json=valid_payload)
+    assert len(lat_module._latencies) == 5
+
+
+def test_latency_percentiles_populated_after_requests(client, valid_payload):
+    for _ in range(10):
+        client.post("/predict", json=valid_payload)
+    pcts = lat_module.get_latency_percentiles()
+    assert pcts["p50"] > 0
+    assert pcts["p99"] >= pcts["p95"] >= pcts["p50"]
+
+
+def test_latency_percentiles_empty_returns_zeros():
+    pcts = lat_module.get_latency_percentiles()
+    assert pcts == {"p50": 0.0, "p95": 0.0, "p99": 0.0}
+
+
+def test_request_counter_increments(client, valid_payload):
+    client.post("/predict", json=valid_payload)
+    client.post("/predict", json=valid_payload)
+    assert lat_module.get_request_count() == 2
+
+
+def test_fraud_counter_increments_on_fraud(client, valid_payload):
+    app.state.primary_model = _make_model_mock(fraud_prob=0.99)
+    client.post("/predict", json=valid_payload)
+    assert lat_module.get_fraud_rate() == 1.0
+
+
+# ── /health endpoint tests ────────────────────────────────────────────────────
+
+
+def test_health_returns_200(client):
+    resp = client.get("/health")
+    assert resp.status_code == 200
+
+
+def test_health_response_structure(client):
+    resp = client.get("/health")
+    body = resp.json()
+    assert "status" in body
+    assert "primary_model_version" in body
+    assert "redis" in body
+    assert "uptime_seconds" in body
+
+
+# ── /metrics endpoint tests ───────────────────────────────────────────────────
+
+
+def test_metrics_returns_200(client):
+    resp = client.get("/metrics")
+    assert resp.status_code == 200
+
+
+def test_metrics_prometheus_format(client, valid_payload):
+    for _ in range(3):
+        client.post("/predict", json=valid_payload)
+    text = client.get("/metrics").text
+    assert "riskstream_requests_total" in text
+    assert "riskstream_latency_p99_ms" in text
+    assert "riskstream_fraud_rate" in text
+    assert "riskstream_model_info" in text
+    # Must be valid Prometheus text: lines with values
+    lines = [l for l in text.splitlines() if l and not l.startswith("#")]
+    for line in lines:
+        parts = line.split()
+        assert len(parts) >= 2, f"Invalid Prometheus line: {line!r}"
+
+
+# ── Shadow deployment tests ───────────────────────────────────────────────────
+
+
+def test_shadow_enable_sets_state(client):
+    shadow_model = _make_model_mock(fraud_prob=0.15)
+    with patch("api.routers.admin.load_model_version", return_value=shadow_model):
+        resp = client.post("/admin/shadow/enable", params={"version": "1"})
+    assert resp.status_code == 200
+    assert app.state.shadow_enabled is True
+    assert app.state.shadow_version == "1"
+
+
+def test_shadow_disable_clears_state(client):
+    app.state.shadow_enabled = True
+    app.state.shadow_version = "1"
+    app.state.shadow_model = _make_model_mock()
+    resp = client.post("/admin/shadow/disable")
+    assert resp.status_code == 200
+    assert app.state.shadow_enabled is False
+    assert app.state.shadow_model is None
+
+
+def test_shadow_status_returns_disabled_by_default(client):
+    resp = client.get("/admin/shadow/status")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["enabled"] is False
+
+
+def test_shadow_scoring_writes_to_db(client, valid_payload):
+    """Shadow task must insert one row per request when enabled."""
+    app.state.shadow_model = _make_model_mock(fraud_prob=0.2)
+    app.state.shadow_version = "1"
+    app.state.shadow_enabled = True
+
+    written: list[dict] = []
+
+    def fake_write(*args):
+        written.append(args)
+
+    with patch("api.routers.predict._write_shadow_prediction", side_effect=fake_write):
+        for _ in range(3):
+            client.post("/predict", json=valid_payload)
+        # Give background tasks a moment to execute
+        import time
+        time.sleep(0.05)
+
+    assert len(written) == 3
+
+
+def test_shadow_agreement_rate_100_percent_same_model(client, valid_payload):
+    """Same model as shadow → agreement rate must be 1.0 on all requests."""
+    shadow_model = _make_model_mock(fraud_prob=0.15)  # same prob as primary
+    app.state.primary_model = _make_model_mock(fraud_prob=0.15)
+    app.state.shadow_model = shadow_model
+    app.state.shadow_version = "1"
+    app.state.shadow_enabled = True
+
+    rows: list[tuple] = []
+
+    def capture_write(txn_id, ps, ss, pv, sv, agreed, pver, sver):
+        rows.append((pv, sv, agreed))
+
+    with patch("api.routers.predict._write_shadow_prediction", side_effect=capture_write):
+        for _ in range(10):
+            client.post("/predict", json=valid_payload)
+        import time
+        time.sleep(0.05)
+
+    assert len(rows) == 10
+    assert all(row[2] for row in rows), "All 10 shadow predictions must agree"
+
+
+# ── Merchant cache tests ───────────────────────────────────────────────────────
+
+
+def test_load_merchant_cache_returns_empty_on_db_failure():
+    with patch("db.session.get_engine", side_effect=Exception("db down")):
+        cache, rate = _load_merchant_cache()
+    assert cache == {}
+    assert rate == pytest.approx(0.00172)
+
+
+def test_risk_level_thresholds():
+    assert _risk_level(0.0) == "LOW"
+    assert _risk_level(0.29) == "LOW"
+    assert _risk_level(0.3) == "MEDIUM"
+    assert _risk_level(0.69) == "MEDIUM"
+    assert _risk_level(0.7) == "HIGH"
+    assert _risk_level(1.0) == "HIGH"

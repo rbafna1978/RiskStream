@@ -180,6 +180,9 @@ def run_training(parquet_path: str | None = None) -> tuple[str, str]:
             registered_model_name="riskstream-fraud-detector",
         )
 
+        # Log isolation forest so the serving layer can compute anomaly_score at inference time
+        mlflow.sklearn.log_model(iso_forest, artifact_path="isolation_forest")
+
     # Retrieve version number
     client = mlflow.MlflowClient()
     versions = client.search_model_versions("name='riskstream-fraud-detector'")

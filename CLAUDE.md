@@ -94,6 +94,15 @@ RiskStream/
   ~1s), online Redis pipeline (sorted-set rolling aggregates, pipelined commands, 48h TTL),
   shared feature registry preventing training/serving skew, merchant fraud rate lookup table,
   feature parity verified (offline == online within 1e-6), latency benchmark passing (< 5ms).
+- **Phase 3 ✅** — XGBoost + Isolation Forest trained, Platt calibrated,
+  PR-AUC=0.9588, registered in MLflow as riskstream-fraud-detector v1,
+  14/14 tests passing.
+- **Phase 4 ✅** — FastAPI inference endpoint (POST /predict, p99 < 50ms target),
+  shadow deployment (enable/disable/status via /admin, results in shadow_predictions table),
+  latency middleware (rolling deque, /metrics Prometheus text), merchant fraud rate
+  in-memory cache (zero Postgres reads on hot path), isolation forest logged to MLflow
+  alongside calibrated model so serving can compute anomaly_score at inference time,
+  33/33 tests passing.
 
 ## Known Decisions + Reasons (Do Not Revisit These)
 - Synthetic data calibrated to Kaggle CC fraud statistics — not piped directly to avoid

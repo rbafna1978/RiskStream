@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     # MLflow
     mlflow_tracking_uri: str = "http://localhost:5001"
     mlflow_experiment_name: str = "riskstream-fraud-detection"
+    model_name: str = "riskstream-fraud-detector"
+
+    # Serving
+    fraud_threshold: float = 0.5
 
 
 settings = Settings()

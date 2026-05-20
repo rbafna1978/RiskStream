@@ -1,8 +1,8 @@
 """
 MLflow model loader for Phase 4 serving.
 
-Loads the registered calibrated model by name from the MLflow registry.
-Caches the model in memory — never reloads on repeated calls.
+Loads the registered calibrated model and isolation forest by name from MLflow.
+Primary model is cached in memory — never reloads on repeated calls.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from features.feature_definitions import FEATURE_NAMES
 logger = logging.getLogger(__name__)
 
 _cached_model: Any | None = None
+_cached_iso_forest: Any | None = None
 
 
 def load_model(
@@ -61,11 +62,49 @@ def load_model(
     return _cached_model
 
 
-def get_feature_names() -> list[str]:
-    """
-    Return the exact feature list in the exact order the model expects.
+def load_model_version(model_name: str, version: str) -> Any:
+    """Load a specific model version from MLflow without using the global cache.
 
-    This is the serving contract: 13 original features (in FEATURE_NAMES order)
-    followed by the engineered anomaly_score feature.
+    Used for shadow deployment where a second version must be loaded alongside the primary.
+    """
+    mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
+    model_uri = f"models:/{model_name}/{version}"
+    logger.info("Loading model %s version %s (shadow)", model_name, version)
+    return mlflow.sklearn.load_model(model_uri)
+
+
+def load_isolation_forest(
+    model_name: str = "riskstream-fraud-detector",
+) -> Any:
+    """Load the isolation forest saved alongside the primary model's MLflow run.
+
+    Resolves the latest model version, looks up its run_id, and loads the
+    isolation_forest artifact from that run. Cached after first call.
+    """
+    global _cached_iso_forest
+    if _cached_iso_forest is not None:
+        return _cached_iso_forest
+
+    mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
+    client = mlflow.MlflowClient()
+    versions = client.search_model_versions(f"name='{model_name}'")
+    if not versions:
+        raise ValueError(
+            f"No versions found for model '{model_name}'. "
+            "Run python -m models.training.train first."
+        )
+    latest = sorted(versions, key=lambda v: int(v.version))[-1]
+    run_id = latest.run_id
+    iso_uri = f"runs:/{run_id}/isolation_forest"
+    logger.info("Loading isolation forest from run %s", run_id)
+    _cached_iso_forest = mlflow.sklearn.load_model(iso_uri)
+    logger.info("Isolation forest loaded and cached.")
+    return _cached_iso_forest
+
+
+def get_feature_names() -> list[str]:
+    """Return the exact feature list in the exact order the model expects.
+
+    Serving contract: 13 original features (FEATURE_NAMES order) + anomaly_score.
     """
     return FEATURE_NAMES + ["anomaly_score"]

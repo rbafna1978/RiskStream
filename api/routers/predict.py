@@ -1,0 +1,201 @@
+"""
+POST /predict — hot inference path.
+
+Latency budget: < 50ms p99.
+All Postgres access happens at startup (merchant cache). Hot path uses only Redis + in-memory model.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import time
+from datetime import datetime, timezone
+from functools import partial
+from uuid import UUID
+
+import numpy as np
+from fastapi import APIRouter, Request
+from sqlalchemy import text
+
+from api.middleware.latency import increment_fraud, increment_request
+from api.schemas.request import TransactionRequest
+from api.schemas.response import PredictionResponse
+from config.settings import settings
+from models.serving.loader import get_feature_names
+
+logger = logging.getLogger(__name__)
+router = APIRouter(tags=["predict"])
+
+# Authoritative feature order — must match get_feature_names() exactly
+FEATURE_ORDER: list[str] = get_feature_names()
+
+
+@router.post("/predict", response_model=PredictionResponse)
+async def predict(request: Request, body: TransactionRequest) -> PredictionResponse:
+    t_start = time.perf_counter()
+    state = request.app.state
+
+    ts: datetime = body.timestamp  # type: ignore[assignment]
+
+    # ── 1. Transaction-level features (inline — no call overhead) ─────────────
+    amount_log = math.log1p(body.amount)
+    hour_of_day = ts.hour
+    day_of_week = ts.weekday()
+    is_weekend = float(day_of_week >= 5)
+    amount_to_limit_ratio = body.amount / body.card_credit_limit
+
+    # ── 2. Card rolling features from Redis ───────────────────────────────────
+    card_feats = state.online_pipeline.get_card_features(body.card_id, ts)
+
+    # ── 3. Merchant rolling features from Redis ────────────────────────────────
+    merchant_feats = state.online_pipeline.get_merchant_features(body.merchant_id, ts)
+
+    # ── 4. Merchant historical fraud rate from in-memory cache ────────────────
+    merchant_fraud_rate = state.merchant_cache.get(
+        body.merchant_id, state.global_fraud_rate
+    )
+
+    # ── 5. Assemble 13-feature vector in contract order ───────────────────────
+    feature_dict: dict[str, float] = {
+        "amount_log":                    amount_log,
+        "hour_of_day":                   float(hour_of_day),
+        "day_of_week":                   float(day_of_week),
+        "is_weekend":                    is_weekend,
+        "amount_to_limit_ratio":         amount_to_limit_ratio,
+        "tx_count_1h":                   float(card_feats["tx_count_1h"]),
+        "tx_count_24h":                  float(card_feats["tx_count_24h"]),
+        "tx_amount_sum_1h":              float(card_feats["tx_amount_sum_1h"]),
+        "tx_amount_avg_24h":             float(card_feats["tx_amount_avg_24h"]),
+        "tx_amount_std_24h":             float(card_feats["tx_amount_std_24h"]),
+        "time_since_last_tx":            float(card_feats["time_since_last_tx"]),
+        "merchant_fraud_rate_historical": float(merchant_fraud_rate),
+        "merchant_tx_count_24h":         float(merchant_feats["merchant_tx_count_24h"]),
+    }
+    X_13 = np.array([[feature_dict[name] for name in FEATURE_ORDER[:13]]])
+
+    # ── 6. Isolation Forest anomaly score (14th feature) ─────────────────────
+    anomaly_score = float(-state.iso_forest.decision_function(X_13)[0])
+    X_14 = np.hstack([X_13, [[anomaly_score]]])
+
+    # ── 7. Score with primary model ───────────────────────────────────────────
+    fraud_score = float(state.primary_model.predict_proba(X_14)[0][1])
+    is_fraud = fraud_score > settings.fraud_threshold
+
+    # ── 8. Update Redis aggregates (AFTER scoring) ────────────────────────────
+    tx_dict = {
+        "card_id":        body.card_id,
+        "merchant_id":    body.merchant_id,
+        "transaction_id": str(body.transaction_id),
+        "amount":         body.amount,
+        "timestamp":      ts,
+    }
+    state.online_pipeline.update_card_aggregates(tx_dict)
+    state.online_pipeline.update_merchant_aggregates(tx_dict)
+
+    # ── 9. Shadow scoring — non-blocking background task ─────────────────────
+    if state.shadow_enabled and state.shadow_model is not None:
+        asyncio.create_task(
+            _shadow_task(
+                state,
+                body.transaction_id,
+                X_14,
+                fraud_score,
+                is_fraud,
+                state.primary_version,
+            )
+        )
+
+    # ── 10. Counters for /metrics ─────────────────────────────────────────────
+    increment_request()
+    if is_fraud:
+        increment_fraud()
+
+    latency_ms = (time.perf_counter() - t_start) * 1000.0
+
+    return PredictionResponse(
+        transaction_id=body.transaction_id,
+        fraud_score=round(fraud_score, 6),
+        is_fraud=is_fraud,
+        risk_level=_risk_level(fraud_score),
+        model_version=state.primary_version,
+        latency_ms=round(latency_ms, 3),
+        timestamp=datetime.now(timezone.utc),
+    )
+
+
+def _risk_level(score: float) -> str:
+    if score < 0.3:
+        return "LOW"
+    if score < 0.7:
+        return "MEDIUM"
+    return "HIGH"
+
+
+async def _shadow_task(
+    state: object,
+    transaction_id: UUID,
+    X_14: np.ndarray,
+    primary_score: float,
+    primary_verdict: bool,
+    primary_version: str,
+) -> None:
+    try:
+        shadow_score = float(state.shadow_model.predict_proba(X_14)[0][1])  # type: ignore[attr-defined]
+        shadow_verdict = shadow_score > settings.fraud_threshold
+        agreed = primary_verdict == shadow_verdict
+
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(
+            None,
+            partial(
+                _write_shadow_prediction,
+                str(transaction_id),
+                primary_score,
+                shadow_score,
+                primary_verdict,
+                shadow_verdict,
+                agreed,
+                primary_version,
+                state.shadow_version,  # type: ignore[attr-defined]
+            ),
+        )
+    except Exception:
+        logger.exception("Shadow scoring failed for transaction %s", transaction_id)
+
+
+def _write_shadow_prediction(
+    transaction_id: str,
+    primary_score: float,
+    shadow_score: float,
+    primary_verdict: bool,
+    shadow_verdict: bool,
+    agreed: bool,
+    primary_version: str,
+    shadow_version: str,
+) -> None:
+    from db.session import get_engine
+
+    engine = get_engine()
+    with engine.connect() as conn:
+        conn.execute(
+            text("""
+                INSERT INTO shadow_predictions
+                    (transaction_id, primary_score, shadow_score, primary_verdict,
+                     shadow_verdict, agreed, primary_version, shadow_version)
+                VALUES
+                    (:txn_id, :ps, :ss, :pv, :sv, :agreed, :pver, :sver)
+            """),
+            dict(
+                txn_id=transaction_id,
+                ps=primary_score,
+                ss=shadow_score,
+                pv=primary_verdict,
+                sv=shadow_verdict,
+                agreed=agreed,
+                pver=primary_version,
+                sver=shadow_version,
+            ),
+        )
+        conn.commit()

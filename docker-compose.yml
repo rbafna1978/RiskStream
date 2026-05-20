@@ -47,6 +47,29 @@ services:
       - mlflow_artifacts:/mlflow/artifacts
       - mlflow_backend:/mlflow/backend
 
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: riskstream_api
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://riskstream:riskstream@postgres:5432/riskstream
+      - REDIS_URL=redis://redis:6379
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    volumes:
+      - .:/app
+    working_dir: /app
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --workers 1
+
 volumes:
   postgres_data:
   redis_data:

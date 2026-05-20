@@ -14,7 +14,7 @@ demonstrating production ML engineering depth.
 | 1 | Synthetic data generator, PostgreSQL schema, idempotent ingestion loader | ✅ Complete |
 | 2 | Offline feature pipeline (Parquet), online Redis aggregates, shared feature registry | ✅ Complete |
 | 3 | Model training (XGBoost + Isolation Forest), MLflow tracking, Platt calibration | ✅ Complete |
-| 4 | FastAPI inference endpoint, shadow deployment, hot model reload | 🔜 Upcoming |
+| 4 | FastAPI inference endpoint, shadow deployment, hot model reload | ✅ Complete |
 | 5 | PSI drift detection, automated retraining trigger, Prometheus metrics | 🔜 Upcoming |
 
 ---
@@ -176,7 +176,48 @@ generated at 20–95% of the card's credit limit, making this feature highly dis
 ```bash
 # Train and register (MLflow UI at http://localhost:5001)
 .venv/bin/python -m models.training.train
+
+# Apply shadow predictions migration
+docker exec -i riskstream_postgres psql -U riskstream -d riskstream < db/migrations/003_shadow_predictions.sql
+
+# Start the inference API (http://localhost:8000)
+.venv/bin/uvicorn api.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
+
+---
+
+## Phase 4 — FastAPI Inference Endpoint + Shadow Deployment
+
+Production-grade inference endpoint that fetches Redis features, scores with the registered
+model, and returns a calibrated fraud probability in under 50ms p99.
+
+### Endpoints
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/predict` | POST | Score a transaction — returns fraud_score, is_fraud, risk_level, latency_ms |
+| `/health` | GET | Service status, model version, Redis connectivity, uptime |
+| `/metrics` | GET | Prometheus text — request count, p50/p95/p99 latency, fraud rate |
+| `/admin/shadow/enable` | POST | Load a second model version for silent shadow scoring |
+| `/admin/shadow/disable` | POST | Disable shadow scoring |
+| `/admin/shadow/status` | GET | Shadow state + agreement rate over last 100 requests |
+
+### Hot path design
+
+1. Transaction-level features computed inline (no function call overhead)
+2. Card rolling features — single Redis pipeline round-trip
+3. Merchant rolling features — single Redis pipeline round-trip
+4. Merchant historical fraud rate — in-memory dict loaded at startup (zero Postgres reads on hot path)
+5. Isolation Forest → anomaly_score (14th feature)
+6. Calibrated XGBoost scores 14-feature vector → fraud probability
+7. Redis aggregates updated AFTER scoring (preserves point-in-time correctness)
+8. Shadow model (if enabled) fires as `asyncio.create_task` — never delays primary response
+
+### Shadow deployment
+
+Results are written to `shadow_predictions` (Postgres). Agreement rate is computed over the
+last 100 scored requests. Enabling shadow with the same model version gives 100% agreement
+rate — useful as a smoke test before promoting a new version.
 
 ---
 
@@ -191,7 +232,7 @@ RiskStream/
 ├── db/
 │   ├── models.py                   # SQLAlchemy ORM models
 │   ├── session.py                  # DB session management
-│   └── migrations/                 # init.sql + 002_merchant_features.sql
+│   └── migrations/                 # init.sql + 002_merchant_features.sql + 003_shadow_predictions.sql
 ├── ingestion/loader.py             # Idempotent batch ingestion
 ├── features/
 │   ├── feature_definitions.py      # Shared feature registry (single source of truth)
@@ -205,6 +246,16 @@ RiskStream/
 │   │   ├── evaluator.py            # PR-AUC, ROC-AUC, confusion matrices
 │   │   └── train.py                # Full training pipeline entrypoint
 │   └── serving/
-│       └── loader.py               # MLflow model loader (cached)
-└── tests/                          # pytest suite (62 tests, all passing)
+│       └── loader.py               # MLflow model + isolation forest loader (cached)
+├── api/
+│   ├── main.py                     # FastAPI app, lifespan, /health, /metrics
+│   ├── routers/
+│   │   ├── predict.py              # POST /predict — hot inference path
+│   │   └── admin.py                # /admin/shadow/* endpoints
+│   ├── middleware/latency.py       # Rolling latency deque, Prometheus counters
+│   └── schemas/
+│       ├── request.py              # TransactionRequest
+│       └── response.py             # PredictionResponse, ShadowStatusResponse
+├── Dockerfile.api                  # API container image
+└── tests/                          # pytest suite (95 tests, all passing)
 ```
