@@ -103,6 +103,13 @@ RiskStream/
   in-memory cache (zero Postgres reads on hot path), isolation forest logged to MLflow
   alongside calibrated model so serving can compute anomaly_score at inference time,
   33/33 tests passing.
+- **Phase 5 ✅** — PSI drift detection engine (14 features, quantile bucketing, epsilon-safe),
+  training distribution baseline builder (10k-sample JSON, anomaly_score included),
+  nightly drift orchestrator (APScheduler 02:00, writes to drift_reports + drift_run_summary),
+  automated retraining trigger (imports run_training(), updates retraining_log, calls
+  /admin/reload for zero-downtime hot-swap), simulate_drift utility for testing,
+  /admin/drift/run on-demand endpoint, /admin/reload hot-swap endpoint,
+  116/118 tests passing (2 pre-existing offline integration test failures unrelated to Phase 5).
 
 ## Known Decisions + Reasons (Do Not Revisit These)
 - Synthetic data calibrated to Kaggle CC fraud statistics — not piped directly to avoid

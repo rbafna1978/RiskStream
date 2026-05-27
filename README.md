@@ -15,7 +15,7 @@ demonstrating production ML engineering depth.
 | 2 | Offline feature pipeline (Parquet), online Redis aggregates, shared feature registry | ✅ Complete |
 | 3 | Model training (XGBoost + Isolation Forest), MLflow tracking, Platt calibration | ✅ Complete |
 | 4 | FastAPI inference endpoint, shadow deployment, hot model reload | ✅ Complete |
-| 5 | PSI drift detection, automated retraining trigger, Prometheus metrics | 🔜 Upcoming |
+| 5 | PSI drift detection, automated retraining trigger, hot model reload | ✅ Complete |
 
 ---
 
@@ -63,7 +63,7 @@ distribution statistics (Kaggle ULB dataset parameters — dataset itself not us
 
 Key properties:
 - **0.172% fraud rate** matching real-world class imbalance
-- **Log-normal amount distributions** — fraud skews lower than legitimate (real fraud behaviour)
+- **Log-normal amount distributions** — fraud skews higher than legitimate (large high-value amounts match real fraud behaviour)
 - **Realistic hourly volume curve** — low 2–5 am, twin peaks at noon and 6 pm
 - **Per-card spending profiles** — each of 10,000 cards has a stable mean amount and preferred
   merchant categories, making velocity features meaningful
@@ -201,6 +201,8 @@ model, and returns a calibrated fraud probability in under 50ms p99.
 | `/admin/shadow/enable` | POST | Load a second model version for silent shadow scoring |
 | `/admin/shadow/disable` | POST | Disable shadow scoring |
 | `/admin/shadow/status` | GET | Shadow state + agreement rate over last 100 requests |
+| `/admin/reload` | POST | Hot-swap primary model to latest MLflow version (zero downtime) |
+| `/admin/drift/run` | POST | Trigger PSI drift detection immediately on demand |
 
 ### Hot path design
 
@@ -218,6 +220,52 @@ model, and returns a calibrated fraud probability in under 50ms p99.
 Results are written to `shadow_predictions` (Postgres). Agreement rate is computed over the
 last 100 scored requests. Enabling shadow with the same model version gives 100% agreement
 rate — useful as a smoke test before promoting a new version.
+
+---
+
+## Phase 5 — Drift Detection + Automated Retraining
+
+RiskStream monitors itself. A nightly APScheduler job (02:00 local time) computes Population
+Stability Index (PSI) across all 14 input features, comparing the current transaction window
+against the training distribution baseline. Any feature exceeding PSI ≥ 0.2 triggers a full
+retraining run automatically, hot-swaps the new model into the serving layer, and logs
+everything to Postgres — no human intervention required.
+
+### Drift detection pipeline
+
+1. **Baseline** — built once from `training_features.parquet`; stores 10k sampled values +
+   quantile edges + stats per feature as `data/monitoring/baseline.json`
+2. **Detector** — queries recent transactions, recomputes all 14 features
+   (including `anomaly_score` via the loaded Isolation Forest), computes PSI per feature,
+   writes results to `drift_reports` + `drift_run_summary` tables
+3. **Alert handler** — on PSI ≥ 0.2: logs structured alert, calls `run_training()`,
+   records outcome in `retraining_log`, calls `POST /admin/reload` for zero-downtime swap
+4. **Scheduler** — `AsyncIOScheduler` wired into FastAPI lifespan; fires nightly at 02:00
+
+### PSI thresholds
+
+| PSI | Level | Action |
+|-----|-------|--------|
+| < 0.1 | GREEN | No action |
+| 0.1 – 0.2 | YELLOW | Log warning |
+| ≥ 0.2 | RED | Trigger retraining |
+
+### Setup
+
+```bash
+# Apply monitoring tables migration
+docker exec -i riskstream_postgres psql -U riskstream -d riskstream \
+  < db/migrations/004_monitoring.sql
+
+# Build the training distribution baseline (run once, or after each manual retrain)
+.venv/bin/python -m monitoring.drift.baseline
+
+# Run drift detection on demand (full 90-day synthetic dataset)
+.venv/bin/python -m monitoring.drift.detector --window-hours 2160
+
+# Simulate drift for testing (shifts 100k recent transaction amounts by 3x)
+.venv/bin/python -m monitoring.drift.simulate_drift --drift-factor 3.0 --count 100000
+```
 
 ---
 
@@ -248,14 +296,28 @@ RiskStream/
 │   └── serving/
 │       └── loader.py               # MLflow model + isolation forest loader (cached)
 ├── api/
-│   ├── main.py                     # FastAPI app, lifespan, /health, /metrics
+│   ├── main.py                     # FastAPI app, lifespan, APScheduler, /health, /metrics
 │   ├── routers/
 │   │   ├── predict.py              # POST /predict — hot inference path
-│   │   └── admin.py                # /admin/shadow/* endpoints
+│   │   └── admin.py                # /admin/shadow/*, /admin/reload, /admin/drift/run
 │   ├── middleware/latency.py       # Rolling latency deque, Prometheus counters
 │   └── schemas/
 │       ├── request.py              # TransactionRequest
 │       └── response.py             # PredictionResponse, ShadowStatusResponse
+├── monitoring/
+│   ├── drift/
+│   │   ├── psi.py                  # PSI computation engine (quantile bucketing, epsilon-safe)
+│   │   ├── baseline.py             # Training distribution baseline builder
+│   │   ├── detector.py             # Nightly drift orchestrator (14 features)
+│   │   └── simulate_drift.py       # Test utility — artificially shifts transaction amounts
+│   ├── scheduler/jobs.py           # APScheduler nightly job (02:00)
+│   └── alerts/handler.py           # Retraining trigger + retraining_log writer
+├── data/monitoring/baseline.json   # Persisted training distribution baseline
+├── db/migrations/
+│   ├── init.sql
+│   ├── 002_merchant_features.sql
+│   ├── 003_shadow_predictions.sql
+│   └── 004_monitoring.sql          # drift_reports, drift_run_summary, retraining_log
 ├── Dockerfile.api                  # API container image
-└── tests/                          # pytest suite (95 tests, all passing)
+└── tests/                          # pytest suite (116/118 passing)
 ```

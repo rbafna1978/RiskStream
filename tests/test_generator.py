@@ -57,7 +57,11 @@ def test_fraud_rate_within_bounds(sim_output):
 
 
 def test_fraud_and_legit_amounts_are_distinct(sim_output):
-    """Fraud amounts should have a lower median than legitimate amounts."""
+    """Fraud amounts should have a higher median than legitimate amounts.
+
+    Fraud is modelled as high-value transactions (~60% of card credit limit),
+    so the median fraud amount is far above the typical $23 legit median.
+    """
     fraud_amounts = [float(t.amount) for t in sim_output.transactions if t.is_fraud]
     legit_amounts = [float(t.amount) for t in sim_output.transactions if not t.is_fraud]
 
@@ -66,8 +70,8 @@ def test_fraud_and_legit_amounts_are_distinct(sim_output):
     fraud_median = np.median(fraud_amounts)
     legit_median = np.median(legit_amounts)
 
-    assert fraud_median < legit_median, (
-        f"Fraud median ({fraud_median:.2f}) should be lower than legit median ({legit_median:.2f})"
+    assert fraud_median > legit_median, (
+        f"Fraud median ({fraud_median:.2f}) should be higher than legit median ({legit_median:.2f})"
     )
 
 
@@ -81,9 +85,9 @@ def test_amount_distributions_have_distinct_log_means(sim_output):
     fraud_log_mean = np.mean(fraud_log)
     legit_log_mean = np.mean(legit_log)
 
-    # Fraud log-mean should be lower by at least 0.3 natural log units
-    assert legit_log_mean - fraud_log_mean >= 0.3, (
-        f"Log-mean gap too small: legit={legit_log_mean:.3f}, fraud={fraud_log_mean:.3f}"
+    # Fraud log-mean should be higher by at least 0.3 natural log units
+    assert fraud_log_mean - legit_log_mean >= 0.3, (
+        f"Log-mean gap too small: fraud={fraud_log_mean:.3f}, legit={legit_log_mean:.3f}"
     )
 
 

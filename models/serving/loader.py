@@ -102,6 +102,36 @@ def load_isolation_forest(
     return _cached_iso_forest
 
 
+def reload_primary_model(
+    model_name: str = "riskstream-fraud-detector",
+) -> tuple[Any, Any, str]:
+    """
+    Force-reload both the primary model and isolation forest from MLflow.
+
+    Clears the module-level caches so the next load_model() / load_isolation_forest()
+    fetches the latest registered version. Used by POST /admin/reload.
+
+    Returns:
+        (calibrated_model, iso_forest, version_string)
+    """
+    global _cached_model, _cached_iso_forest
+    _cached_model = None
+    _cached_iso_forest = None
+
+    model = load_model(model_name)
+    iso = load_isolation_forest(model_name)
+
+    mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
+    client = mlflow.MlflowClient()
+    versions = client.search_model_versions(f"name='{model_name}'")
+    version = (
+        str(sorted(versions, key=lambda v: int(v.version))[-1].version)
+        if versions
+        else "unknown"
+    )
+    return model, iso, version
+
+
 def get_feature_names() -> list[str]:
     """Return the exact feature list in the exact order the model expects.
 

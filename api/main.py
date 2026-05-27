@@ -29,6 +29,7 @@ from api.routers import admin, predict
 from config.settings import settings
 from features.online.pipeline import OnlinePipeline
 from models.serving.loader import load_isolation_forest, load_model
+from monitoring.scheduler.jobs import create_scheduler
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +68,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.global_fraud_rate = global_fraud_rate
     app.state.online_pipeline = online_pipeline
 
+    scheduler = create_scheduler()
+    scheduler.start()
+    logger.info("APScheduler started — drift detection scheduled nightly at 02:00")
+
     logger.info("API startup complete — primary model version %s", primary_version)
     yield
 
+    scheduler.shutdown(wait=False)
     online_pipeline._redis.close()
     logger.info("API shutdown complete")
 

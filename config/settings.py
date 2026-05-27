@@ -32,5 +32,11 @@ class Settings(BaseSettings):
     # Serving
     fraud_threshold: float = 0.5
 
+    # Monitoring
+    psi_drift_threshold: float = 0.2
+    psi_window_hours: int = 24
+    baseline_path: str = "data/monitoring/baseline.json"
+    api_base_url: str = "http://localhost:8000"
+
 
 settings = Settings()

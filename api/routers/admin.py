@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, HTTPException, Request
@@ -72,3 +73,31 @@ async def shadow_status(request: Request) -> ShadowStatusResponse:
         shadow_version=getattr(state, "shadow_version", None),
         agreement_rate=agreement_rate,
     )
+
+
+@router.post("/reload")
+async def reload_model(request: Request) -> dict:
+    """Hot-swap the primary model to the latest registered MLflow version."""
+    from models.serving.loader import reload_primary_model
+
+    state = request.app.state
+    try:
+        new_model, new_iso, new_version = reload_primary_model(settings.model_name)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Reload failed: {exc}") from exc
+
+    state.primary_model = new_model
+    state.iso_forest = new_iso
+    state.primary_version = new_version
+    logger.info("Hot-swapped primary model to version %s", new_version)
+    return {"status": "reloaded", "new_version": new_version}
+
+
+@router.post("/drift/run")
+async def trigger_drift_run() -> dict:
+    """Trigger drift detection immediately (does not wait for nightly schedule)."""
+    from monitoring.drift.detector import run_drift_detection
+
+    loop = asyncio.get_running_loop()
+    result = await loop.run_in_executor(None, run_drift_detection)
+    return result
