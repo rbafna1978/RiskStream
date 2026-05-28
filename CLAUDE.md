@@ -110,6 +110,12 @@ RiskStream/
   /admin/reload for zero-downtime hot-swap), simulate_drift utility for testing,
   /admin/drift/run on-demand endpoint, /admin/reload hot-swap endpoint,
   116/118 tests passing (2 pre-existing offline integration test failures unrelated to Phase 5).
+- **Phase 6 ✅** — One-command Docker startup (init container handles full setup: migrations,
+  500k transaction ingest, offline pipeline, model training, MLflow registration, PSI baseline),
+  prediction_log table (async fire-and-forget logging on every /predict call), 5-page Streamlit
+  dashboard (System Overview, Live Scoring, Model Performance, Drift Monitor, Retraining History),
+  /admin/retrain manual trigger endpoint, Dockerfile.init + Dockerfile.dashboard,
+  complete README rewrite. This is the final phase — project complete.
 
 ## Known Decisions + Reasons (Do Not Revisit These)
 - Synthetic data calibrated to Kaggle CC fraud statistics — not piped directly to avoid

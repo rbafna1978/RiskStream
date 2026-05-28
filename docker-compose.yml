@@ -47,13 +47,11 @@ services:
       - mlflow_artifacts:/mlflow/artifacts
       - mlflow_backend:/mlflow/backend
 
-  api:
+  init:
     build:
       context: .
-      dockerfile: Dockerfile.api
-    container_name: riskstream_api
-    ports:
-      - "8000:8000"
+      dockerfile: Dockerfile.init
+    container_name: riskstream_init
     depends_on:
       postgres:
         condition: service_healthy
@@ -68,7 +66,51 @@ services:
     volumes:
       - .:/app
     working_dir: /app
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: riskstream_api
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+      init:
+        condition: service_completed_successfully
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://riskstream:riskstream@postgres:5432/riskstream
+      - REDIS_URL=redis://redis:6379
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    volumes:
+      - .:/app
+    working_dir: /app
     command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --workers 1
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile.dashboard
+    container_name: riskstream_dashboard
+    ports:
+      - "8501:8501"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://riskstream:riskstream@postgres:5432/riskstream
+      - API_URL=http://api:8000
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    volumes:
+      - .:/app
+    working_dir: /app
+    command: streamlit run dashboard/app.py --server.port 8501 --server.address 0.0.0.0
 
 volumes:
   postgres_data:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 
 from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import text
@@ -101,3 +102,20 @@ async def trigger_drift_run() -> dict:
     loop = asyncio.get_running_loop()
     result = await loop.run_in_executor(None, run_drift_detection)
     return result
+
+
+@router.post("/retrain")
+async def trigger_manual_retrain() -> dict:
+    """Directly trigger a full model retraining run (bypasses drift check)."""
+    from monitoring.alerts.handler import trigger_retraining
+
+    trigger_run_id = str(uuid.uuid4())
+    drift_summary = {
+        "run_id": trigger_run_id,
+        "drifted_features": ["manual_trigger"],
+        "max_psi": 0.0,
+        "max_psi_feature": "manual_trigger",
+    }
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, trigger_retraining, drift_summary)
+    return {"status": "retraining_triggered", "trigger_run_id": trigger_run_id}

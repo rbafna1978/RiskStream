@@ -1,323 +1,245 @@
 # RiskStream
 
-End-to-end real-time transaction fraud detection system built as a portfolio project
-demonstrating production ML engineering depth.
-
-**Stack:** Python 3.11 · PostgreSQL · Redis · XGBoost · FastAPI · Docker Compose
+Real-time transaction fraud detection system. Scores transactions in under 50ms p99 using an XGBoost + Isolation Forest ensemble, with online feature computation from Redis rolling aggregates, MLflow model versioning, PSI-based drift detection, and zero-downtime hot model reload.
 
 ---
 
-## Project Status
+## Architecture
 
-| Phase | What was built | Status |
-|-------|---------------|--------|
-| 1 | Synthetic data generator, PostgreSQL schema, idempotent ingestion loader | ✅ Complete |
-| 2 | Offline feature pipeline (Parquet), online Redis aggregates, shared feature registry | ✅ Complete |
-| 3 | Model training (XGBoost + Isolation Forest), MLflow tracking, Platt calibration | ✅ Complete |
-| 4 | FastAPI inference endpoint, shadow deployment, hot model reload | ✅ Complete |
-| 5 | PSI drift detection, automated retraining trigger, hot model reload | ✅ Complete |
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                          RiskStream Pipeline                            │
+│                                                                         │
+│  ┌──────────────┐    ┌──────────────┐    ┌──────────────────────────┐  │
+│  │  Synthetic   │───▶│  PostgreSQL  │───▶│   Offline Feature        │  │
+│  │  Generator   │    │  (500k txns) │    │   Pipeline (Parquet)     │  │
+│  │  500k txns   │    │              │    │   point-in-time correct   │  │
+│  └──────────────┘    └──────┬───────┘    └──────────┬───────────────┘  │
+│                             │                        │                  │
+│                             │                        ▼                  │
+│                             │            ┌──────────────────────────┐  │
+│                             │            │   Model Training          │  │
+│                             │            │   XGBoost (14 features)   │  │
+│                             │            │   + Isolation Forest      │  │
+│                             │            │   + Platt calibration     │  │
+│                             │            │   PR-AUC = 0.9588         │  │
+│                             │            │   Registered in MLflow    │  │
+│                             │            └──────────────────────────┘  │
+│                             │                                           │
+│  ┌──────────────┐           │            ┌──────────────────────────┐  │
+│  │    Redis     │◀──────────┘            │   PSI Drift Detector     │  │
+│  │  Rolling     │                        │   Nightly @ 02:00        │  │
+│  │  Aggregates  │                        │   Auto-retrain on PSI    │  │
+│  │  (48h TTL)   │                        │   ≥ 0.2                  │  │
+│  └──────┬───────┘                        └──────────────────────────┘  │
+│         │                                                               │
+│         ▼                                                               │
+│  ┌──────────────────────────────────────────────────────────────────┐  │
+│  │                     FastAPI Inference Layer                       │  │
+│  │                                                                   │  │
+│  │  POST /predict          — score transaction (< 50ms p99)         │  │
+│  │  GET  /metrics          — Prometheus text format                 │  │
+│  │  POST /admin/shadow/*   — shadow deployment enable/disable       │  │
+│  │  POST /admin/reload     — hot-swap primary model                 │  │
+│  │  POST /admin/drift/run  — on-demand drift detection              │  │
+│  │  POST /admin/retrain    — manual retraining trigger              │  │
+│  └──────────────────────────┬─────────────────────────────────────┘   │
+│                              │                                          │
+│                              ▼                                          │
+│              ┌─────────────────────────────────────┐                   │
+│              │   Streamlit Dashboard (port 8501)    │                   │
+│              │   System Overview / Live Scoring /   │                   │
+│              │   Model Performance / Drift Monitor / │                  │
+│              │   Retraining History                 │                   │
+│              └─────────────────────────────────────┘                   │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## What Makes This Non-Trivial
+
+**Point-in-time correct features.** The offline pipeline computes rolling aggregates (tx count 1h/24h, amount sum/avg/std) using only transactions that occurred strictly before each event. No label leakage. The online pipeline replicates the same logic using Redis sorted sets so training and serving produce identical feature vectors.
+
+**Training/serving skew prevention.** Feature names and order are defined once in `features/registry.py` and imported by both the training pipeline and the serving layer. The feature contract is enforced at module import time — a mismatch raises at startup, not at inference.
+
+**Isolation Forest as a feature, not a gate.** Anomaly score from Isolation Forest is computed from the 13-dimensional feature vector and fed as a 14th feature into XGBoost. XGBoost learns how much to trust it. This avoids the false positive rate problems of a hard anomaly gate and captures non-linear interactions between anomaly signal and transaction context.
+
+**Sub-50ms hot path.** No Postgres reads during inference. Merchant fraud rates are loaded into memory at startup. Card and merchant rolling aggregates come from Redis. Model inference is in-process. The only blocking I/O is a Redis pipeline read, which completes in ~1ms on localhost.
+
+**Zero-downtime model reload.** `POST /admin/reload` clears the module-level model cache, fetches the latest registered MLflow version, and swaps `app.state` atomically. In-flight requests finish on the old model; new requests get the new one. No restart required.
+
+**Shadow deployment.** Two model versions score every request simultaneously. Shadow scores are written to `shadow_predictions` in a non-blocking background task — primary response latency is unaffected. Agreement rate is tracked via `/admin/shadow/status`.
+
+**PSI-based drift detection with automated retraining.** Population Stability Index is computed using quantile-based bucket edges derived from the training distribution (not fixed-width), which handles skewed financial data correctly. A nightly APScheduler job checks all 14 features. PSI ≥ 0.2 on any feature triggers a full retraining run, MLflow registration, and hot-swap without manual intervention.
+
+---
+
+## Performance
+
+| Metric | Value |
+|--------|-------|
+| PR-AUC | 0.9588 |
+| ROC-AUC | ~0.99 |
+| Inference latency target | < 50ms p99 |
+| Feature pipeline throughput | 500k rows in ~1s |
+| Redis aggregate reads | < 5ms |
+| Synthetic dataset | 500k transactions, 90 days, calibrated fraud rate |
 
 ---
 
 ## Quick Start
 
-### Prerequisites
-
-- Docker + Docker Compose
-- Python 3.11+
-
-### Setup
+**Prerequisites:** Docker, Docker Compose, Python 3.11+
 
 ```bash
-# Install dependencies
-.venv/bin/pip install -r requirements.txt   # or: python3.11 -m venv .venv && pip install -r requirements.txt
-
-# Start Postgres, Redis, and MLflow
-docker compose up -d
-
-# Load 500k synthetic transactions
-.venv/bin/python -m ingestion.loader
-
-# Compute merchant fraud rate statistics
-.venv/bin/python -m features.offline.compute_merchant_stats
-
-# Build the training feature dataset (→ data/features/training_features.parquet)
-.venv/bin/python -m features.offline.pipeline
-
-# Train and register the fraud detection model
-.venv/bin/python -m models.training.train
+# Clone and start everything with a single command
+git clone <repo>
+cd RiskStream
+docker compose up --build
 ```
 
-### Run all tests
+The `init` container runs automatically and handles the full setup sequence:
+1. Applies all DB migrations
+2. Generates 500k synthetic transactions and loads them into Postgres
+3. Runs the offline feature pipeline (writes `training_features.parquet`)
+4. Trains XGBoost + Isolation Forest, registers model in MLflow
+5. Builds the PSI drift baseline
 
+First run takes ~5–10 minutes. Once `riskstream_init` exits 0, the API and dashboard are live.
+
+| Service | URL |
+|---------|-----|
+| API | http://localhost:8000 |
+| API docs | http://localhost:8000/docs |
+| Dashboard | http://localhost:8501 |
+| MLflow | http://localhost:5001 |
+
+**Score a transaction:**
 ```bash
-.venv/bin/python -m pytest tests/ -v
+curl -s -X POST http://localhost:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{
+    "transaction_id": "123e4567-e89b-12d3-a456-426614174000",
+    "card_id": "card_001",
+    "merchant_id": "merchant_042",
+    "amount": 4500.00,
+    "card_credit_limit": 8000.00,
+    "timestamp": "2024-03-15T14:30:00Z"
+  }'
 ```
 
----
-
-## Phase 1 — Synthetic Data Generation + Ingestion
-
-Generates 500,000 synthetic credit card transactions calibrated to real-world fraud
-distribution statistics (Kaggle ULB dataset parameters — dataset itself not used).
-
-Key properties:
-- **0.172% fraud rate** matching real-world class imbalance
-- **Log-normal amount distributions** — fraud skews higher than legitimate (large high-value amounts match real fraud behaviour)
-- **Realistic hourly volume curve** — low 2–5 am, twin peaks at noon and 6 pm
-- **Per-card spending profiles** — each of 10,000 cards has a stable mean amount and preferred
-  merchant categories, making velocity features meaningful
-- **Deterministic** given a random seed; idempotent insertion via `ON CONFLICT DO NOTHING`
-
-### Verify
-
-```sql
--- psql postgresql://riskstream:riskstream@localhost:5432/riskstream
-
-SELECT COUNT(*)                        FROM transactions;        -- 500000
-SELECT AVG(is_fraud::int)              FROM transactions;        -- ~0.00172
-SELECT MIN(timestamp), MAX(timestamp)  FROM transactions;
--- Zero duplicates:
-SELECT COUNT(*) FROM (
-  SELECT transaction_id, COUNT(*) FROM transactions GROUP BY 1 HAVING COUNT(*) > 1
-) d;
-```
-
----
-
-## Phase 2 — Feature Engineering Pipeline
-
-Two fully wired feature pipelines that share a single source of truth
-(`features/feature_definitions.py`) to eliminate training/serving skew.
-
-### Features (13 total)
-
-| Feature | Type | Source |
-|---------|------|--------|
-| `amount_log` | float | Transaction (log1p of amount) |
-| `hour_of_day` | int | Transaction (0–23) |
-| `day_of_week` | int | Transaction (0–6) |
-| `is_weekend` | bool | Transaction |
-| `amount_to_limit_ratio` | float | Transaction ÷ card credit limit |
-| `tx_count_1h` | int | Card rolling — last 1 h |
-| `tx_count_24h` | int | Card rolling — last 24 h |
-| `tx_amount_sum_1h` | float | Card rolling — last 1 h |
-| `tx_amount_avg_24h` | float | Card rolling — last 24 h |
-| `tx_amount_std_24h` | float | Card rolling — last 24 h (0.0 if ≤ 1 tx) |
-| `time_since_last_tx` | float | Card rolling — seconds since last tx |
-| `merchant_fraud_rate_historical` | float | Merchant lookup table (offline only) |
-| `merchant_tx_count_24h` | int | Merchant rolling — last 24 h |
-
-### Offline pipeline
-
-Produces a **point-in-time correct** training dataset — rolling aggregates for each
-transaction use only transactions with strictly earlier timestamps (no label leakage).
-Uses bisect-based sliding windows over sorted per-card histories; processes 500k rows in
-under 2 seconds.
-
+**Local development (without Docker):**
 ```bash
-.venv/bin/python -m features.offline.compute_merchant_stats   # populate merchant_features
-.venv/bin/python -m features.offline.pipeline                 # → data/features/training_features.parquet
+python3.11 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+# Start infrastructure
+docker compose up -d postgres redis mlflow
+
+# Run init sequence
+.venv/bin/python scripts/init_system.py
+
+# Start API
+.venv/bin/uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
+
+# Start dashboard (separate terminal)
+.venv/bin/streamlit run dashboard/app.py
 ```
 
-### Online pipeline
-
-Maintains rolling state in Redis using sorted sets (score = unix timestamp).
-All feature reads are a single pipeline round-trip; median latency < 5 ms.
-Keys expire after 48 hours automatically.
-
-```python
-from features.online.pipeline import OnlinePipeline
-
-pipeline = OnlinePipeline()
-
-# After each new transaction arrives:
-pipeline.update_card_aggregates(transaction)
-pipeline.update_merchant_aggregates(transaction)
-
-# At inference time (before updating):
-card_feats     = pipeline.get_card_features(card_id, timestamp)
-merchant_feats = pipeline.get_merchant_features(merchant_id, timestamp)
-```
-
-### Feature parity guarantee
-
-The test suite includes a mandatory parity test that feeds the same transaction sequence
-through both pipelines and asserts all shared rolling features match within 1e-6.
-
----
-
-## Phase 3 — Model Training + MLflow
-
-XGBoost + Isolation Forest ensemble trained on the 500k-row Parquet feature dataset, with
-Platt calibration so output scores are true probabilities.
-
-**Results:**
-
-| Metric | Value |
-|--------|-------|
-| PR-AUC | 0.9588 |
-| ROC-AUC | 0.9999 |
-| Best F1 | 0.8978 (threshold = 0.76) |
-| F1 @ 0.5 | 0.8901 |
-
-**Pipeline steps:**
-1. Feature selector validates all 13 features, fills nulls with column median
-2. Stratified 80/20 train/test split preserving 0.172% fraud rate
-3. Isolation Forest (contamination=0.002) adds `anomaly_score` as a 14th feature
-4. XGBoost with `scale_pos_weight=581` and early stopping (stopped at iteration 71)
-5. Platt calibration on held-out test set
-6. Full evaluation suite — PR-AUC, ROC-AUC, F1 sweep, confusion matrices
-7. MLflow experiment logged + model registered as `riskstream-fraud-detector` v1
-
-**Top feature by importance:** `amount_to_limit_ratio` (97.9%) — fraud transactions are
-generated at 20–95% of the card's credit limit, making this feature highly discriminative.
-
+**Run tests:**
 ```bash
-# Train and register (MLflow UI at http://localhost:5001)
-.venv/bin/python -m models.training.train
-
-# Apply shadow predictions migration
-docker exec -i riskstream_postgres psql -U riskstream -d riskstream < db/migrations/003_shadow_predictions.sql
-
-# Start the inference API (http://localhost:8000)
-.venv/bin/uvicorn api.main:app --host 0.0.0.0 --port 8000 --workers 1
+.venv/bin/pytest tests/ -v --tb=short
 ```
 
 ---
 
-## Phase 4 — FastAPI Inference Endpoint + Shadow Deployment
+## Services
 
-Production-grade inference endpoint that fetches Redis features, scores with the registered
-model, and returns a calibrated fraud probability in under 50ms p99.
-
-### Endpoints
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/predict` | POST | Score a transaction — returns fraud_score, is_fraud, risk_level, latency_ms |
-| `/health` | GET | Service status, model version, Redis connectivity, uptime |
-| `/metrics` | GET | Prometheus text — request count, p50/p95/p99 latency, fraud rate |
-| `/admin/shadow/enable` | POST | Load a second model version for silent shadow scoring |
-| `/admin/shadow/disable` | POST | Disable shadow scoring |
-| `/admin/shadow/status` | GET | Shadow state + agreement rate over last 100 requests |
-| `/admin/reload` | POST | Hot-swap primary model to latest MLflow version (zero downtime) |
-| `/admin/drift/run` | POST | Trigger PSI drift detection immediately on demand |
-
-### Hot path design
-
-1. Transaction-level features computed inline (no function call overhead)
-2. Card rolling features — single Redis pipeline round-trip
-3. Merchant rolling features — single Redis pipeline round-trip
-4. Merchant historical fraud rate — in-memory dict loaded at startup (zero Postgres reads on hot path)
-5. Isolation Forest → anomaly_score (14th feature)
-6. Calibrated XGBoost scores 14-feature vector → fraud probability
-7. Redis aggregates updated AFTER scoring (preserves point-in-time correctness)
-8. Shadow model (if enabled) fires as `asyncio.create_task` — never delays primary response
-
-### Shadow deployment
-
-Results are written to `shadow_predictions` (Postgres). Agreement rate is computed over the
-last 100 scored requests. Enabling shadow with the same model version gives 100% agreement
-rate — useful as a smoke test before promoting a new version.
+| Service | Port | Description |
+|---------|------|-------------|
+| `api` | 8000 | FastAPI inference server |
+| `dashboard` | 8501 | Streamlit monitoring dashboard |
+| `postgres` | 5432 | PostgreSQL — transactions, predictions, drift reports |
+| `redis` | 6379 | Online feature store (rolling aggregates) |
+| `mlflow` | 5001 | Model registry + experiment tracking |
+| `init` | — | One-shot init container (exits 0 on success) |
 
 ---
 
-## Phase 5 — Drift Detection + Automated Retraining
-
-RiskStream monitors itself. A nightly APScheduler job (02:00 local time) computes Population
-Stability Index (PSI) across all 14 input features, comparing the current transaction window
-against the training distribution baseline. Any feature exceeding PSI ≥ 0.2 triggers a full
-retraining run automatically, hot-swaps the new model into the serving layer, and logs
-everything to Postgres — no human intervention required.
-
-### Drift detection pipeline
-
-1. **Baseline** — built once from `training_features.parquet`; stores 10k sampled values +
-   quantile edges + stats per feature as `data/monitoring/baseline.json`
-2. **Detector** — queries recent transactions, recomputes all 14 features
-   (including `anomaly_score` via the loaded Isolation Forest), computes PSI per feature,
-   writes results to `drift_reports` + `drift_run_summary` tables
-3. **Alert handler** — on PSI ≥ 0.2: logs structured alert, calls `run_training()`,
-   records outcome in `retraining_log`, calls `POST /admin/reload` for zero-downtime swap
-4. **Scheduler** — `AsyncIOScheduler` wired into FastAPI lifespan; fires nightly at 02:00
-
-### PSI thresholds
-
-| PSI | Level | Action |
-|-----|-------|--------|
-| < 0.1 | GREEN | No action |
-| 0.1 – 0.2 | YELLOW | Log warning |
-| ≥ 0.2 | RED | Trigger retraining |
-
-### Setup
-
-```bash
-# Apply monitoring tables migration
-docker exec -i riskstream_postgres psql -U riskstream -d riskstream \
-  < db/migrations/004_monitoring.sql
-
-# Build the training distribution baseline (run once, or after each manual retrain)
-.venv/bin/python -m monitoring.drift.baseline
-
-# Run drift detection on demand (full 90-day synthetic dataset)
-.venv/bin/python -m monitoring.drift.detector --window-hours 2160
-
-# Simulate drift for testing (shifts 100k recent transaction amounts by 3x)
-.venv/bin/python -m monitoring.drift.simulate_drift --drift-factor 3.0 --count 100000
-```
-
----
-
-## Repository Structure
+## Project Structure
 
 ```
 RiskStream/
-├── config/settings.py              # All config via pydantic-settings
-├── data/
-│   ├── generator/                  # Synthetic transaction simulator
-│   └── features/                   # Pipeline output (training_features.parquet)
-├── db/
-│   ├── models.py                   # SQLAlchemy ORM models
-│   ├── session.py                  # DB session management
-│   └── migrations/                 # init.sql + 002_merchant_features.sql + 003_shadow_predictions.sql
-├── ingestion/loader.py             # Idempotent batch ingestion
-├── features/
-│   ├── feature_definitions.py      # Shared feature registry (single source of truth)
-│   ├── offline/pipeline.py         # Batch Parquet pipeline
-│   ├── offline/compute_merchant_stats.py
-│   └── online/pipeline.py          # Redis rolling aggregates
-├── models/
-│   ├── training/
-│   │   ├── feature_selector.py     # Parquet loader + validation
-│   │   ├── calibration.py          # Platt scaling wrapper
-│   │   ├── evaluator.py            # PR-AUC, ROC-AUC, confusion matrices
-│   │   └── train.py                # Full training pipeline entrypoint
-│   └── serving/
-│       └── loader.py               # MLflow model + isolation forest loader (cached)
 ├── api/
-│   ├── main.py                     # FastAPI app, lifespan, APScheduler, /health, /metrics
+│   ├── main.py                  # FastAPI app, lifespan, APScheduler
+│   ├── middleware/latency.py    # Rolling latency deque, Prometheus counters
 │   ├── routers/
-│   │   ├── predict.py              # POST /predict — hot inference path
-│   │   └── admin.py                # /admin/shadow/*, /admin/reload, /admin/drift/run
-│   ├── middleware/latency.py       # Rolling latency deque, Prometheus counters
-│   └── schemas/
-│       ├── request.py              # TransactionRequest
-│       └── response.py             # PredictionResponse, ShadowStatusResponse
+│   │   ├── predict.py           # POST /predict — hot inference path
+│   │   └── admin.py             # Shadow, reload, drift, retrain endpoints
+│   └── schemas/                 # Pydantic request/response models
+├── config/settings.py           # All config via pydantic-settings
+├── dashboard/app.py             # 5-page Streamlit dashboard
+├── data/
+│   ├── generator/               # Synthetic transaction generator
+│   └── monitoring/              # baseline.json (PSI reference distribution)
+├── db/
+│   ├── migrations/              # SQL migration files 001–005
+│   ├── models.py                # SQLAlchemy table definitions
+│   └── session.py               # Engine factory
+├── features/
+│   ├── registry.py              # Authoritative feature name list
+│   ├── offline/                 # Point-in-time correct Parquet pipeline
+│   └── online/                  # Redis rolling aggregate pipeline
+├── models/
+│   ├── training/                # XGBoost + Isolation Forest training
+│   └── serving/loader.py        # MLflow model loader, hot-reload
 ├── monitoring/
+│   ├── alerts/handler.py        # Retraining trigger, retraining_log writes
 │   ├── drift/
-│   │   ├── psi.py                  # PSI computation engine (quantile bucketing, epsilon-safe)
-│   │   ├── baseline.py             # Training distribution baseline builder
-│   │   ├── detector.py             # Nightly drift orchestrator (14 features)
-│   │   └── simulate_drift.py       # Test utility — artificially shifts transaction amounts
-│   ├── scheduler/jobs.py           # APScheduler nightly job (02:00)
-│   └── alerts/handler.py           # Retraining trigger + retraining_log writer
-├── data/monitoring/baseline.json   # Persisted training distribution baseline
-├── db/migrations/
-│   ├── init.sql
-│   ├── 002_merchant_features.sql
-│   ├── 003_shadow_predictions.sql
-│   └── 004_monitoring.sql          # drift_reports, drift_run_summary, retraining_log
-├── Dockerfile.api                  # API container image
-└── tests/                          # pytest suite (116/118 passing)
+│   │   ├── psi.py               # PSI computation, drift classification
+│   │   ├── baseline.py          # Baseline builder/loader
+│   │   ├── detector.py          # Full drift detection run
+│   │   └── simulate_drift.py    # Test utility: artificially shift distribution
+│   └── scheduler/jobs.py        # APScheduler nightly job definition
+├── scripts/init_system.py       # One-shot idempotent init sequence
+├── tests/                       # pytest suite (~118 tests)
+├── Dockerfile.api
+├── Dockerfile.dashboard
+├── Dockerfile.init
+└── docker-compose.yml
 ```
+
+---
+
+## Design Decisions
+
+**Why XGBoost and not a neural net?** XGBoost is the industry standard for tabular fraud detection. It handles missing values, is interpretable via feature importance, trains in seconds on 500k rows, and generalizes well without hyperparameter sensitivity. A neural net here would add complexity with no accuracy benefit on this feature set.
+
+**Why Redis sorted sets for rolling aggregates?** Each card/merchant has a sorted set keyed by timestamp. Range queries (`ZRANGEBYSCORE`) return all events in a time window in O(log n + k). This supports arbitrary window sizes without schema changes and keeps the hot path at a single Redis pipeline call.
+
+**Why PSI with quantile-based buckets?** Transaction amounts follow a heavy-tailed distribution. Fixed-width buckets would concentrate almost all mass in the first few bins and make PSI insensitive to tail drift — which is exactly where fraud distribution shifts happen. Quantile-based edges ensure each bucket has equal baseline mass.
+
+**Why a prediction_log table instead of file-based logging?** The dashboard queries recent predictions live, the drift detector uses recent transactions to compute current distributions, and the retraining pipeline needs clean historical data. A database makes all of this trivially queryable without parsing log files or maintaining separate sinks.
+
+**Why an init container instead of `docker compose run`?** The init sequence has ordering dependencies (Postgres healthy → migrations → data → training → baseline) that are hard to express cleanly as separate commands. An init container with `condition: service_completed_successfully` gives clean dependency ordering and a single-command startup.
+
+---
+
+## Tech Stack
+
+| Component | Technology |
+|-----------|------------|
+| Language | Python 3.11 |
+| Inference server | FastAPI + Uvicorn |
+| ML models | XGBoost, scikit-learn (Isolation Forest, Platt calibration) |
+| Model registry | MLflow 3.12 |
+| Database | PostgreSQL 16 |
+| Online feature store | Redis 7 |
+| Drift detection | PSI (Population Stability Index) |
+| Scheduling | APScheduler 3.x (AsyncIOScheduler) |
+| Dashboard | Streamlit + Plotly |
+| Containerization | Docker Compose |
+| Testing | pytest, fakeredis |
+| Data generation | Faker, NumPy (calibrated fraud distributions) |

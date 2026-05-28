@@ -54,6 +54,7 @@ class LatencyMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         start = time.perf_counter()
         response = await call_next(request)
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        record_latency(elapsed_ms)
+        if request.url.path == "/predict":
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            record_latency(elapsed_ms)
         return response
