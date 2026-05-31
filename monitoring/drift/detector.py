@@ -28,6 +28,8 @@ from features.feature_definitions import (
     DEFAULT_TIME_SINCE_LAST_TX,
     FEATURE_NAMES,
     WINDOW_24H_SECS,
+    compute_7d_deviation_features,
+    compute_behavioral_deviation_features,
     compute_card_rolling_features,
 )
 from monitoring.drift.baseline import load_baseline
@@ -35,7 +37,7 @@ from monitoring.drift.psi import BINARY_FEATURES, PSI_MODERATE_DRIFT, classify_d
 
 logger = logging.getLogger(__name__)
 
-_CONTEXT_HOURS: int = 24  # extra history loaded before the target window for rolling windows
+_CONTEXT_HOURS: int = 8 * 24  # 8 days of history so 7-day rolling aggregates are accurate
 
 _TX_QUERY = text("""
     SELECT
@@ -140,12 +142,21 @@ def _compute_features_for_window(
 
         # Card rolling features (using history strictly before this tx)
         rolling = compute_card_rolling_features(c_ts, c_amt, ts_epoch)
-        tx_count_1h = float(rolling["tx_count_1h"])
-        tx_count_24h = float(rolling["tx_count_24h"])
-        tx_amount_sum_1h = float(rolling["tx_amount_sum_1h"])
-        tx_amount_avg_24h = float(rolling["tx_amount_avg_24h"])
-        tx_amount_std_24h = float(rolling["tx_amount_std_24h"])
-        time_since_last_tx = float(rolling["time_since_last_tx"])
+
+        # Behavioral deviation (24h) + 7-day personalization features
+        deviation = compute_behavioral_deviation_features(
+            amount=amount,
+            avg_24h=rolling["tx_amount_avg_24h"],
+            std_24h=rolling["tx_amount_std_24h"],
+            count_24h=rolling["tx_count_24h"],
+            count_1h=rolling["tx_count_1h"],
+        )
+        deviation_7d = compute_7d_deviation_features(
+            amount=amount,
+            avg_7d=rolling["tx_amount_avg_7d"],
+            std_7d=rolling["tx_amount_std_7d"],
+            count_7d=rolling["tx_count_7d"],
+        )
 
         # Merchant features
         merchant_fraud_rate = merchant_fraud_rates.get(merch_id, DEFAULT_MERCHANT_FRAUD_RATE)
@@ -157,14 +168,34 @@ def _compute_features_for_window(
         c_amt.append(amount)
         m_ts.append(ts_epoch)
 
-        # Only collect rows inside the target window
+        # Only collect rows inside the target window. Build a name→value dict and
+        # emit in FEATURE_NAMES order so X columns align with the serving contract.
         if ts_epoch >= window_start_epoch:
-            rows_out.append([
-                amount_log, hour_of_day, day_of_week, is_weekend,
-                amount_to_limit_ratio, tx_count_1h, tx_count_24h,
-                tx_amount_sum_1h, tx_amount_avg_24h, tx_amount_std_24h,
-                time_since_last_tx, merchant_fraud_rate, merchant_tx_count_24h,
-            ])
+            feat_vals: dict[str, float] = {
+                "amount_log":                    amount_log,
+                "hour_of_day":                   hour_of_day,
+                "day_of_week":                   day_of_week,
+                "is_weekend":                    is_weekend,
+                "amount_to_limit_ratio":         amount_to_limit_ratio,
+                "tx_count_1h":                   float(rolling["tx_count_1h"]),
+                "tx_count_24h":                  float(rolling["tx_count_24h"]),
+                "tx_amount_sum_1h":              float(rolling["tx_amount_sum_1h"]),
+                "tx_amount_avg_24h":             float(rolling["tx_amount_avg_24h"]),
+                "tx_amount_std_24h":             float(rolling["tx_amount_std_24h"]),
+                "time_since_last_tx":            float(rolling["time_since_last_tx"]),
+                "tx_count_7d":                   float(rolling["tx_count_7d"]),
+                "tx_amount_avg_7d":              float(rolling["tx_amount_avg_7d"]),
+                "tx_amount_std_7d":              float(rolling["tx_amount_std_7d"]),
+                "merchant_fraud_rate_historical": float(merchant_fraud_rate),
+                "merchant_tx_count_24h":         merchant_tx_count_24h,
+                "amount_vs_avg_ratio":           deviation["amount_vs_avg_ratio"],
+                "amount_z_score":                deviation["amount_z_score"],
+                "amount_vs_7d_avg":              deviation_7d["amount_vs_7d_avg"],
+                "amount_7d_z_score":             deviation_7d["amount_7d_z_score"],
+                "tx_velocity_ratio":             deviation["tx_velocity_ratio"],
+                "is_round_amount":               1.0 if (amount % 100 == 0 and amount >= 100) else 0.0,
+            }
+            rows_out.append([feat_vals[name] for name in FEATURE_NAMES])
 
     if not rows_out:
         logger.warning("No transactions fall within the target window (%s — %s).", window_start, now)
@@ -278,7 +309,7 @@ def run_drift_detection(window_hours: int = 24) -> dict:
             "error": "insufficient_data",
         }
 
-    # FEATURE_NAMES order is the column order in X (13 base features + optional anomaly_score)
+    # FEATURE_NAMES order is the column order in X (base features + optional anomaly_score)
     current_feature_names = list(FEATURE_NAMES) + (["anomaly_score"] if iso_forest is not None else [])
     # Only keep features that exist in both current data and baseline
     monitored = [n for n in current_feature_names if n in baseline]
@@ -286,9 +317,10 @@ def run_drift_detection(window_hours: int = 24) -> dict:
     feature_results: dict[str, dict] = {}
     buckets = 10
 
-    for i, name in enumerate(monitored):
+    for name in monitored:
+        col_idx = current_feature_names.index(name)  # X column for this feature
         baseline_vals = np.array(baseline[name]["values"], dtype=float)
-        current_vals = X[:, i]
+        current_vals = X[:, col_idx]
         is_binary = name in BINARY_FEATURES
 
         psi, breakdown = compute_psi(

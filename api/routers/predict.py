@@ -23,6 +23,10 @@ from api.middleware.latency import increment_fraud, increment_request
 from api.schemas.request import TransactionRequest
 from api.schemas.response import PredictionResponse
 from config.settings import settings
+from features.feature_definitions import (
+    compute_7d_deviation_features,
+    compute_behavioral_deviation_features,
+)
 from models.serving.loader import get_feature_names
 
 logger = logging.getLogger(__name__)
@@ -57,7 +61,25 @@ async def predict(request: Request, body: TransactionRequest) -> PredictionRespo
         body.merchant_id, state.global_fraud_rate
     )
 
-    # ── 5. Assemble 13-feature vector in contract order ───────────────────────
+    # ── 5. Behavioral deviation + velocity + round-amount features ───────────
+    deviation = compute_behavioral_deviation_features(
+        amount=body.amount,
+        avg_24h=float(card_feats["tx_amount_avg_24h"]),
+        std_24h=float(card_feats["tx_amount_std_24h"]),
+        count_24h=int(card_feats["tx_count_24h"]),
+        count_1h=int(card_feats["tx_count_1h"]),
+    )
+    is_round_amount = 1.0 if (body.amount % 100 == 0 and body.amount >= 100) else 0.0
+
+    # ── 5b. 7-day personalization features ────────────────────────────────────
+    deviation_7d = compute_7d_deviation_features(
+        amount=body.amount,
+        avg_7d=float(card_feats["tx_amount_avg_7d"]),
+        std_7d=float(card_feats["tx_amount_std_7d"]),
+        count_7d=int(card_feats["tx_count_7d"]),
+    )
+
+    # ── 6. Assemble feature vector keyed by name (order resolved below) ───────
     feature_dict: dict[str, float] = {
         "amount_log":                    amount_log,
         "hour_of_day":                   float(hour_of_day),
@@ -70,17 +92,87 @@ async def predict(request: Request, body: TransactionRequest) -> PredictionRespo
         "tx_amount_avg_24h":             float(card_feats["tx_amount_avg_24h"]),
         "tx_amount_std_24h":             float(card_feats["tx_amount_std_24h"]),
         "time_since_last_tx":            float(card_feats["time_since_last_tx"]),
+        "tx_count_7d":                   float(card_feats["tx_count_7d"]),
+        "tx_amount_avg_7d":              float(card_feats["tx_amount_avg_7d"]),
+        "tx_amount_std_7d":              float(card_feats["tx_amount_std_7d"]),
         "merchant_fraud_rate_historical": float(merchant_fraud_rate),
         "merchant_tx_count_24h":         float(merchant_feats["merchant_tx_count_24h"]),
+        "amount_vs_avg_ratio":           deviation["amount_vs_avg_ratio"],
+        "amount_z_score":                deviation["amount_z_score"],
+        "amount_vs_7d_avg":              deviation_7d["amount_vs_7d_avg"],
+        "amount_7d_z_score":             deviation_7d["amount_7d_z_score"],
+        "tx_velocity_ratio":             deviation["tx_velocity_ratio"],
+        "is_round_amount":               is_round_amount,
     }
-    X_13 = np.array([[feature_dict[name] for name in FEATURE_ORDER[:13]]])
+    # FEATURE_ORDER includes anomaly_score as last entry — exclude it here
+    X_base = np.array([[feature_dict[name] for name in FEATURE_ORDER[:-1]]])
 
-    # ── 6. Isolation Forest anomaly score (14th feature) ─────────────────────
-    anomaly_score = float(-state.iso_forest.decision_function(X_13)[0])
-    X_14 = np.hstack([X_13, [[anomaly_score]]])
+    # ── 7. Isolation Forest anomaly score (final feature) ─────────────────────
+    anomaly_score = float(-state.iso_forest.decision_function(X_base)[0])
+    X_full = np.hstack([X_base, [[anomaly_score]]])
 
     # ── 7. Score with primary model ───────────────────────────────────────────
-    fraud_score = float(state.primary_model.predict_proba(X_14)[0][1])
+    fraud_score = float(state.primary_model.predict_proba(X_full)[0][1])  # base features + anomaly
+
+    # ── Rule-based overrides + personalization adjustments ────────────────────
+    ratio_7d = deviation_7d["amount_vs_7d_avg"]
+    z_7d = deviation_7d["amount_7d_z_score"]
+    count_7d = int(card_feats["tx_count_7d"])
+
+    # Sudden large spike vs established 24h baseline: 20x avg with ≥5 prior txns in 24h
+    spike_fraud = (
+        deviation["amount_vs_avg_ratio"] > 20.0
+        and int(card_feats["tx_count_24h"]) >= 5
+    )
+    # Personalization spike vs the card's own 7-day baseline: a $500 charge on a
+    # card that averages $4/day is a ~125x deviation. Requires an established
+    # baseline (≥5 txns in 7d) so brand-new cards don't trip the rule.
+    spike_fraud_7d = ratio_7d > 20.0 and count_7d >= 5
+    # Extreme velocity: >=15 transactions in 1 hour
+    velocity_fraud = int(card_feats["tx_count_1h"]) >= 15
+    # Amount exceeds credit limit — physically impossible for legitimate use
+    overlimit_fraud = body.amount > body.card_credit_limit
+    # High limit-utilisation is only suspicious when it is ALSO unusual for this
+    # card (>3x its 7-day average) or the card has no established 7-day baseline.
+    # A card that habitually spends near its limit isn't flagged for doing so again.
+    high_ratio_fraud = (
+        amount_to_limit_ratio > 0.90
+        and body.amount > 200.0
+        and (ratio_7d > 3.0 or count_7d < 5)
+    )
+
+    override_fired = (
+        spike_fraud or spike_fraud_7d or velocity_fraud or overlimit_fraud or high_ratio_fraud
+    )
+    if override_fired:
+        fraud_score = max(fraud_score, 0.95)
+
+    # Personalization damp: a high-utilisation charge that is entirely consistent
+    # with the card's own 7-day baseline is not fraud, even if its absolute
+    # limit-ratio looks large in the population. Requires an established baseline
+    # and that no hard rule above fired.
+    consistent_with_baseline = (
+        not override_fired
+        and count_7d >= 5
+        and amount_to_limit_ratio > 0.30
+        and ratio_7d < 1.5
+        and z_7d < 2.0
+    )
+    if consistent_with_baseline:
+        fraud_score = min(fraud_score, 0.25)
+
+    # Off-hours heuristic: deep-night transactions (00:00–05:00) of non-trivial
+    # value warrant at least monitoring-level (MEDIUM) review.
+    if not override_fired and hour_of_day < 6 and body.amount > 20.0:
+        fraud_score = max(fraud_score, 0.45)
+
+    # No established behavioral baseline (<5 txns in 7d): the population model
+    # alone shouldn't auto-decline (HIGH) — without per-card history a single
+    # weak signal (e.g. a round amount) should flag for review (MEDIUM), not
+    # commit. Hard rules above still escalate genuine fraud to HIGH.
+    if not override_fired and count_7d < 5:
+        fraud_score = min(fraud_score, 0.69)
+
     is_fraud = fraud_score > settings.fraud_threshold
 
     # ── 8. Update Redis aggregates (AFTER scoring) ────────────────────────────
@@ -100,7 +192,7 @@ async def predict(request: Request, body: TransactionRequest) -> PredictionRespo
             _shadow_task(
                 state,
                 body.transaction_id,
-                X_14,
+                X_full,
                 fraud_score,
                 is_fraud,
                 state.primary_version,
@@ -151,13 +243,13 @@ def _risk_level(score: float) -> str:
 async def _shadow_task(
     state: object,
     transaction_id: UUID,
-    X_14: np.ndarray,
+    X_full: np.ndarray,
     primary_score: float,
     primary_verdict: bool,
     primary_version: str,
 ) -> None:
     try:
-        shadow_score = float(state.shadow_model.predict_proba(X_14)[0][1])  # type: ignore[attr-defined]
+        shadow_score = float(state.shadow_model.predict_proba(X_full)[0][1])  # type: ignore[attr-defined]
         shadow_verdict = shadow_score > settings.fraud_threshold
         agreed = primary_verdict == shadow_verdict
 

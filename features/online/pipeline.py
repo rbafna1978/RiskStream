@@ -13,7 +13,7 @@ Key schema:
       score  = unix timestamp (float seconds)
       member = "{transaction_id}"
 
-TTL on every key: 48 hours (auto-expire stale data).
+TTL on every key: 8 days (covers the 7-day window with a 1-day buffer).
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from features.feature_definitions import (
     SHARED_CARD_ROLLING_FEATURES,
     SHARED_MERCHANT_ROLLING_FEATURES,
     WINDOW_1H_SECS,
+    WINDOW_7D_SECS,
     WINDOW_24H_SECS,
     compute_card_rolling_features,
     compute_std,
@@ -100,27 +101,33 @@ class OnlinePipeline:
         ts   = _to_epoch(timestamp)
         key  = _card_key(card_id)
 
-        # Single pipeline round-trip: fetch 24h window members with scores
-        # and the most-recent entry (for time_since_last_tx).
+        # Single pipeline round-trip: fetch the full 7-day window members with
+        # scores (the widest window we need) and the most-recent entry (for
+        # time_since_last_tx). The 1h / 24h subsets are derived by score filter.
         with self._redis.pipeline(transaction=False) as pipe:
-            pipe.zrangebyscore(key, ts - WINDOW_24H_SECS, ts, withscores=True)
+            pipe.zrangebyscore(key, ts - WINDOW_7D_SECS, ts, withscores=True)
             pipe.zrevrangebyscore(key, ts, "-inf", start=0, num=1, withscores=True)
             results = pipe.execute()
 
-        members_24h: list[tuple[str, float]] = results[0]
-        last_entry:  list[tuple[str, float]] = results[1]
+        members_7d: list[tuple[str, float]] = results[0]
+        last_entry: list[tuple[str, float]] = results[1]
 
-        # Parse amounts and split by 1h / 24h window
+        # Parse amounts and split by 1h / 24h / 7d window
+        amounts_7d:  list[float] = []
         amounts_24h: list[float] = []
         amounts_1h:  list[float] = []
-        lo_1h = ts - WINDOW_1H_SECS
+        lo_1h  = ts - WINDOW_1H_SECS
+        lo_24h = ts - WINDOW_24H_SECS
 
-        for member, score in members_24h:
+        for member, score in members_7d:
             amt = float(member.split(":", 1)[0])
-            amounts_24h.append(amt)
-            if score >= lo_1h:
-                amounts_1h.append(amt)
+            amounts_7d.append(amt)
+            if score >= lo_24h:
+                amounts_24h.append(amt)
+                if score >= lo_1h:
+                    amounts_1h.append(amt)
 
+        count_7d  = len(amounts_7d)
         count_24h = len(amounts_24h)
         count_1h  = len(amounts_1h)
 
@@ -137,6 +144,9 @@ class OnlinePipeline:
             "tx_amount_avg_24h":  sum(amounts_24h) / count_24h if count_24h else 0.0,
             "tx_amount_std_24h":  compute_std(amounts_24h),
             "time_since_last_tx": time_since,
+            "tx_count_7d":        count_7d,
+            "tx_amount_avg_7d":   sum(amounts_7d) / count_7d if count_7d else 0.0,
+            "tx_amount_std_7d":   compute_std(amounts_7d),
         }
 
     def get_merchant_features(

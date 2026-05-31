@@ -117,5 +117,5 @@ async def trigger_manual_retrain() -> dict:
         "max_psi_feature": "manual_trigger",
     }
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(None, trigger_retraining, drift_summary)
+    loop.run_in_executor(None, trigger_retraining, drift_summary)
     return {"status": "retraining_triggered", "trigger_run_id": trigger_run_id}

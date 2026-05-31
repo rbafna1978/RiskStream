@@ -203,8 +203,9 @@ class TransactionSimulator:
         for i in range(n):
             card = self._cards[card_indices[i]]
             is_fraud = bool(is_fraud_arr[i])
-            amount = self._sample_amount(card, is_fraud)
-            merchant_id, merchant_category = self._sample_merchant(card, is_fraud)
+            fraud_type = self._fraud_type() if is_fraud else "legit"
+            amount = self._sample_amount(card, is_fraud, fraud_type)
+            merchant_id, merchant_category = self._sample_merchant(card, is_fraud, fraud_type)
             txn_id = uuid.UUID(bytes=uuid_bytes[i * 16 : (i + 1) * 16])
 
             txns.append(
@@ -242,26 +243,45 @@ class TransactionSimulator:
             for i in range(n)
         ]
 
-    def _sample_amount(self, card: CardProfile, is_fraud: bool) -> float:
+    # Fraud type mix — probabilities must sum to 1.0
+    _FRAUD_TYPE_PROBS = [0.40, 0.25, 0.20, 0.15]
+    _FRAUD_TYPES      = ["limit", "spike", "velocity", "round"]
+
+    def _fraud_type(self) -> str:
+        return str(self._rng.choice(self._FRAUD_TYPES, p=self._FRAUD_TYPE_PROBS))
+
+    def _sample_amount(self, card: CardProfile, is_fraud: bool, fraud_type: str = "limit") -> float:
         if is_fraud:
-            # High fraction of card's credit limit — makes amount_to_limit_ratio predictive
-            fraction = float(np.clip(
-                self._rng.normal(FRAUD_LIMIT_FRACTION_MU, FRAUD_LIMIT_FRACTION_SIGMA),
-                0.20, 0.95,
-            ))
-            raw = card.credit_limit * fraction
+            if fraud_type == "limit":
+                # Classic: large fraction of credit limit
+                fraction = float(np.clip(
+                    self._rng.normal(FRAUD_LIMIT_FRACTION_MU, FRAUD_LIMIT_FRACTION_SIGMA),
+                    0.20, 0.95,
+                ))
+                raw = card.credit_limit * fraction
+            elif fraud_type == "spike":
+                # Behavioral spike: both a large absolute amount AND a high limit fraction
+                # so the model can learn from amount_log + amount_to_limit_ratio even without history
+                fraction = float(np.clip(self._rng.normal(0.25, 0.10), 0.15, 0.60))
+                spike_amt = card.mean_amount * float(self._rng.uniform(15, 50))
+                raw = max(card.credit_limit * fraction, spike_amt)
+            elif fraud_type == "velocity":
+                # Velocity fraud: moderate amounts but many rapid transactions
+                # Keep amounts recognisable but slightly elevated
+                fraction = float(np.clip(self._rng.normal(0.10, 0.05), 0.05, 0.25))
+                raw = card.credit_limit * fraction
+            else:  # round
+                # Card testing: suspiciously round amounts ($500, $1000, $2000, $5000)
+                choices = [500.0, 1000.0, 2000.0, 5000.0]
+                raw = float(self._rng.choice(choices))
         else:
-            # Use card's own spending profile to maintain consistency
             raw = float(np.exp(self._rng.normal(
                 np.log(max(card.mean_amount, 1.0)), card.amount_sigma
             )))
         return round(min(raw, MAX_AMOUNT), 2)
 
-    def _sample_merchant(self, card: CardProfile, is_fraud: bool) -> tuple[str, str]:
-        if is_fraud or not card.preferred_categories:
-            # Fraud: pick any merchant (ignoring card preferences)
-            idx = int(self._rng.integers(0, NUM_MERCHANTS))
-        else:
+    def _sample_merchant(self, card: CardProfile, is_fraud: bool, fraud_type: str = "limit") -> tuple[str, str]:
+        if not is_fraud and card.preferred_categories:
             # Legitimate: 70% chance to use a preferred category
             if self._rng.random() < 0.70:
                 pref_cat = card.preferred_categories[
@@ -270,9 +290,21 @@ class TransactionSimulator:
                 candidates = self._merchant_category_index.get(pref_cat, [])
                 if candidates:
                     idx = candidates[int(self._rng.integers(0, len(candidates)))]
-                else:
-                    idx = int(self._rng.integers(0, NUM_MERCHANTS))
-            else:
-                idx = int(self._rng.integers(0, NUM_MERCHANTS))
+                    return self._merchants[idx]
+            idx = int(self._rng.integers(0, NUM_MERCHANTS))
+            return self._merchants[idx]
 
+        # Fraud merchant selection varies by type
+        if fraud_type == "spike" or fraud_type == "round":
+            # Off-pattern: pick a merchant NOT in the card's preferred categories
+            all_indices = list(range(NUM_MERCHANTS))
+            preferred_set: set[int] = set()
+            for cat in card.preferred_categories:
+                preferred_set.update(self._merchant_category_index.get(cat, []))
+            off_pattern = [i for i in all_indices if i not in preferred_set]
+            if off_pattern:
+                idx = off_pattern[int(self._rng.integers(0, len(off_pattern)))]
+                return self._merchants[idx]
+        # limit and velocity: any merchant
+        idx = int(self._rng.integers(0, NUM_MERCHANTS))
         return self._merchants[idx]

@@ -135,6 +135,6 @@ def reload_primary_model(
 def get_feature_names() -> list[str]:
     """Return the exact feature list in the exact order the model expects.
 
-    Serving contract: 13 original features (FEATURE_NAMES order) + anomaly_score.
+    Serving contract: all FEATURE_NAMES (registry order) + anomaly_score appended last.
     """
     return FEATURE_NAMES + ["anomaly_score"]

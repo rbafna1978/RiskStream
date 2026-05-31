@@ -30,7 +30,11 @@ PARQUET_COLUMNS = {
     "amount_to_limit_ratio",
     "tx_count_1h", "tx_count_24h", "tx_amount_sum_1h",
     "tx_amount_avg_24h", "tx_amount_std_24h", "time_since_last_tx",
+    "tx_count_7d", "tx_amount_avg_7d", "tx_amount_std_7d",
     "merchant_fraud_rate_historical", "merchant_tx_count_24h",
+    "amount_vs_avg_ratio", "amount_z_score",
+    "amount_vs_7d_avg", "amount_7d_z_score",
+    "tx_velocity_ratio", "is_round_amount",
 }
 
 
@@ -295,7 +299,12 @@ def test_feature_parity_offline_vs_online():
             assert offline_card[feat] == online_card[feat], (
                 f"Parity fail on {feat}: offline={offline_card[feat]}, online={online_card[feat]}"
             )
-        for feat in ["tx_amount_sum_1h", "tx_amount_avg_24h", "tx_amount_std_24h", "time_since_last_tx"]:
+        for feat in ["tx_count_7d"]:
+            assert offline_card[feat] == online_card[feat], (
+                f"Parity fail on {feat}: offline={offline_card[feat]}, online={online_card[feat]}"
+            )
+        for feat in ["tx_amount_sum_1h", "tx_amount_avg_24h", "tx_amount_std_24h", "time_since_last_tx",
+                     "tx_amount_avg_7d", "tx_amount_std_7d"]:
             assert abs(offline_card[feat] - online_card[feat]) < TOLERANCE, (
                 f"Parity fail on {feat}: offline={offline_card[feat]:.8f}, online={online_card[feat]:.8f}"
             )

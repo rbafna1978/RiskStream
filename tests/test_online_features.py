@@ -180,7 +180,7 @@ def test_card_key_has_ttl(pipeline):
     key = f"riskstream:card:{TEST_CARD_ID}:tx_history"
     ttl = r.ttl(key)
     assert ttl > 0, f"Expected positive TTL, got {ttl}"
-    assert ttl <= 48 * 3600, f"TTL {ttl} exceeds 48h maximum"
+    assert ttl <= 8 * 24 * 3600, f"TTL {ttl} exceeds 8-day maximum"
 
 
 # ── Latency benchmark ─────────────────────────────────────────────────────────

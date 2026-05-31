@@ -216,6 +216,117 @@ def _risk_badge(level: str) -> str:
     return f"{colours.get(level, '⚪')} {level}"
 
 
+# ── Plain-English vocabulary (shared across pages) ───────────────────────────
+# Maps internal feature names → everyday labels a non-technical user understands.
+PLAIN_FEATURE_NAMES: dict[str, str] = {
+    "amount_log": "Transaction size",
+    "hour_of_day": "Time of day",
+    "day_of_week": "Day of week",
+    "is_weekend": "Weekend purchase",
+    "amount_to_limit_ratio": "Amount vs. credit limit",
+    "tx_count_1h": "Transactions in last hour",
+    "tx_count_24h": "Transactions in last 24 hours",
+    "tx_amount_sum_1h": "Total spent in last hour",
+    "tx_amount_avg_24h": "Average spend (24 hours)",
+    "tx_amount_std_24h": "Spend variability (24 hours)",
+    "time_since_last_tx": "Time since last transaction",
+    "tx_count_7d": "Transactions in last 7 days",
+    "tx_amount_avg_7d": "Your usual spending (7-day average)",
+    "tx_amount_std_7d": "How much your spending varies (7 days)",
+    "merchant_fraud_rate_historical": "Merchant's fraud history",
+    "merchant_tx_count_24h": "Merchant activity (24 hours)",
+    "amount_vs_avg_ratio": "Amount vs. your recent average",
+    "amount_z_score": "How unusual this amount is (24h)",
+    "amount_vs_7d_avg": "Amount vs. your usual spending",
+    "amount_7d_z_score": "How unusual this amount is for you",
+    "tx_velocity_ratio": "Spending speed (burst detector)",
+    "is_round_amount": "Suspiciously round amount",
+    "anomaly_score": "Overall unusualness score",
+}
+
+# One-sentence explanation of what each feature measures (used on Drift Monitor).
+PLAIN_FEATURE_DESC: dict[str, str] = {
+    "amount_log": "The size of the transaction.",
+    "hour_of_day": "What time of day the transaction happened.",
+    "day_of_week": "Which day of the week the transaction happened.",
+    "is_weekend": "Whether the purchase was on a weekend.",
+    "amount_to_limit_ratio": "How much of the card's credit limit this charge uses.",
+    "tx_count_1h": "How many times the card was used in the last hour.",
+    "tx_count_24h": "How many times the card was used in the last day.",
+    "tx_amount_sum_1h": "Total amount spent on the card in the last hour.",
+    "tx_amount_avg_24h": "The card's average purchase size over the last day.",
+    "tx_amount_std_24h": "How much the card's purchases varied over the last day.",
+    "time_since_last_tx": "How long since the card was last used.",
+    "tx_count_7d": "How many times the card was used in the last week.",
+    "tx_amount_avg_7d": "The card's typical purchase size over the last week.",
+    "tx_amount_std_7d": "How much the card's purchases varied over the last week.",
+    "merchant_fraud_rate_historical": "How often this merchant has seen fraud in the past.",
+    "merchant_tx_count_24h": "How busy this merchant has been over the last day.",
+    "amount_vs_avg_ratio": "This charge compared to the card's recent average.",
+    "amount_z_score": "How far this charge sits from the card's recent norm.",
+    "amount_vs_7d_avg": "This charge compared to what the card usually spends.",
+    "amount_7d_z_score": "How far outside the card's usual range this charge is.",
+    "tx_velocity_ratio": "Whether the card is being used in a sudden burst.",
+    "is_round_amount": "Whether the amount is a suspiciously round number.",
+    "anomaly_score": "An overall 'how strange is this?' score.",
+}
+
+
+def _plain_feature(name: str) -> str:
+    return PLAIN_FEATURE_NAMES.get(name, name.replace("_", " ").title())
+
+
+# Plain-English label + one-line meaning for each risk band.
+RISK_EXPLAIN: dict[str, str] = {
+    "LOW": "Normal spending pattern detected",
+    "MEDIUM": "Some unusual activity, monitoring recommended",
+    "HIGH": "Strongly resembles known fraud patterns, immediate review recommended",
+}
+
+
+def _score_sentence(score: float) -> str:
+    if score < 0.3:
+        return "✅ This transaction looks safe"
+    if score < 0.7:
+        return "🟡 This transaction looks suspicious"
+    return "🔴 This transaction is likely fraud"
+
+
+def _explain_prediction(payload: dict, result: dict, importance: list[dict]) -> list[str]:
+    """Plain-English reasons a transaction scored the way it did.
+
+    Combines signals we can read directly from the transaction with the model's
+    most influential features (used as a proxy, per design)."""
+    reasons: list[str] = []
+    amount = float(payload.get("amount", 0) or 0)
+    limit = float(payload.get("card_credit_limit", 0) or 0)
+    ratio = amount / limit if limit > 0 else 0.0
+
+    if limit > 0 and amount > limit:
+        reasons.append("Amount exceeds the card's credit limit")
+    elif ratio > 0.90:
+        reasons.append("Amount is right at the card's credit limit")
+    elif ratio > 0.50:
+        reasons.append("Amount uses a large share of the credit limit")
+    if amount % 100 == 0 and amount >= 100:
+        reasons.append("Amount is a suspiciously round number")
+    if amount >= 1000:
+        reasons.append("Unusually large transaction size")
+
+    if result.get("risk_level") == "LOW" and not reasons:
+        reasons.append("Consistent with normal spending for this card")
+
+    # Fill remaining slots from the model's globally most-important features.
+    for f in importance:
+        if len(reasons) >= 3:
+            break
+        label = _plain_feature(f["feature"])
+        if label not in reasons:
+            reasons.append(label)
+
+    return reasons[:3]
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Page 1 — System Overview
 # ══════════════════════════════════════════════════════════════════════════════
@@ -223,22 +334,55 @@ def _risk_badge(level: str) -> str:
 def page_overview() -> None:
     st.title("System Overview")
 
+    st.markdown(
+        "### What is RiskStream?\n"
+        "RiskStream watches credit-card transactions as they happen and gives each one a "
+        "**fraud risk score**. It learns each card's normal spending habits, so it can spot a "
+        "charge that doesn't fit — like a $500 purchase on a card that usually buys $4 coffees. "
+        "When fraud patterns shift over time, it notices and retrains itself automatically."
+    )
+
     health = _cached_health()
 
     col1, col2, col3, col4 = st.columns(4)
     with col1:
         status = "🟢 Online" if health else "🔴 Offline"
-        st.metric("API Status", status)
+        st.metric("API Status", status,
+                  help="Whether the fraud-scoring service is up and answering requests.")
     with col2:
         version = health.get("primary_model_version", "—") if health else "—"
-        st.metric("Model Version", f"v{version}")
+        st.metric("Model Version", f"v{version}",
+                  help="The AI model currently making fraud decisions. Higher versions have "
+                       "been retrained on newer data.")
     with col3:
         redis = health.get("redis", "unknown") if health else "unknown"
-        st.metric("Redis", "🟢 Connected" if redis == "connected" else "🔴 " + redis)
+        st.metric("Redis", "🟢 Connected" if redis == "connected" else "🔴 " + redis,
+                  help="The fast in-memory store that tracks each card's recent activity so "
+                       "scoring stays under ~50 milliseconds.")
     with col4:
         uptime = health.get("uptime_seconds", 0) if health else 0
         mins = int(uptime // 60)
-        st.metric("API Uptime", f"{mins}m {int(uptime % 60)}s")
+        st.metric("API Uptime", f"{mins}m {int(uptime % 60)}s",
+                  help="How long the scoring service has been running without a restart.")
+
+    # ── Plain-English system health summary ─────────────────────────────────
+    drift = _cached_drift_summary()
+    retrain = _cached_retraining_log()
+    latest_retrain_status = retrain[0].get("status") if retrain else None
+    recent_drift = drift[0].get("drifted_features", 0) if drift else 0
+
+    if not health:
+        st.error("**Action required:** the scoring service is offline — transactions are not "
+                 "being scored right now.")
+    elif latest_retrain_status == "IN_PROGRESS":
+        st.warning("**Drift detected — the model is retraining.** Scoring continues on the "
+                   "current model until the new one is ready.")
+    elif recent_drift and recent_drift > 0:
+        st.warning(f"**Heads up:** the last drift check flagged {recent_drift} feature(s) that "
+                   "have shifted. The system will retrain if the shift is significant.")
+    else:
+        st.success("**Everything is running normally.** The model is healthy and no significant "
+                   "drift has been detected.")
 
     st.divider()
 
@@ -360,10 +504,36 @@ def page_live_scoring() -> None:
             fig.update_layout(height=300)
             st.plotly_chart(fig, use_container_width=True)
 
+            # Plain-English verdict beneath the gauge
+            st.markdown(f"#### {_score_sentence(fraud_score)}")
+            level = result.get("risk_level", "—")
+            st.markdown(f"{_risk_badge(level)} — **{RISK_EXPLAIN.get(level, '')}**")
+
+            # Why this score? — top contributing factors in plain English
+            st.markdown("##### Why this score?")
+            health = _cached_health()
+            mv = health.get("primary_model_version", "1") if health else "1"
+            importance = _cached_feature_importance(mv)
+            reasons = _explain_prediction(payload, result, importance)
+            for r in reasons:
+                st.markdown(f"- {r}")
+            st.caption("Top factors are derived from the transaction and the model's most "
+                       "influential features.")
+
     st.divider()
     st.subheader("Recent Predictions")
     recent = _cached_recent_predictions(20)
     if recent:
+        def _row_summary(r: dict) -> str:
+            risk = r.get("risk_level", "")
+            amt = r.get("amount", 0)
+            merch = r.get("merchant_id", "")
+            if risk == "HIGH":
+                return f"Likely fraud — ${amt:.0f} at {merch} flagged for immediate review"
+            if risk == "MEDIUM":
+                return f"Somewhat unusual — ${amt:.0f} at {merch}, worth monitoring"
+            return f"Looks normal — ${amt:.0f} at {merch} approved"
+
         display = [
             {
                 "Time": str(r.get("scored_at", ""))[:19],
@@ -373,6 +543,7 @@ def page_live_scoring() -> None:
                 "Score": f"{r.get('fraud_score', 0):.4f}",
                 "Risk": r.get("risk_level", ""),
                 "Fraud": "Yes" if r.get("is_fraud") else "No",
+                "Plain English": _row_summary(r),
                 "Latency": f"{r.get('latency_ms', 0):.1f}ms",
                 "Model": f"v{r.get('model_version', '')}",
             }
@@ -397,11 +568,20 @@ def page_model_performance() -> None:
     metrics = _cached_mlflow_run_metrics(model_version)
 
     if metrics:
+        pr_auc = metrics.get("pr_auc", 0)
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("PR-AUC", f"{metrics.get('pr_auc', 0):.4f}")
-        c2.metric("ROC-AUC", f"{metrics.get('roc_auc', 0):.4f}")
-        c3.metric("Best F1", f"{metrics.get('best_f1', 0):.4f}")
-        c4.metric("F1 @ 0.5", f"{metrics.get('f1_at_0.5', 0):.4f}")
+        c1.metric("PR-AUC", f"{pr_auc:.4f}",
+                  help="How well the model catches fraud. 1.0 is perfect, 0.5 is random "
+                       f"guessing. Our model scores {pr_auc:.2f} — it catches the large "
+                       "majority of fraud with very few false alarms.")
+        c2.metric("ROC-AUC", f"{metrics.get('roc_auc', 0):.4f}",
+                  help="The model's overall ability to tell fraud apart from legitimate "
+                       "transactions across all thresholds. Closer to 1.0 is better.")
+        c3.metric("Best F1", f"{metrics.get('best_f1', 0):.4f}",
+                  help="The balance between catching real fraud and not flagging innocent "
+                       "transactions, at the best decision threshold. Higher is better.")
+        c4.metric("F1 @ 0.5", f"{metrics.get('f1_at_0.5', 0):.4f}",
+                  help="The same balance measured at the standard 0.5 cutoff.")
 
         st.divider()
         st.subheader("Precision / Recall at Best Threshold")
@@ -425,14 +605,27 @@ def page_model_performance() -> None:
         ))
         fig.update_layout(barmode="group", height=300, yaxis=dict(range=[0, 1]))
         st.plotly_chart(fig, use_container_width=True)
+
+        with st.expander("What do these accuracy terms mean? (confusion matrix)"):
+            st.markdown(
+                "When the model judges a transaction it can be right or wrong in four ways:\n\n"
+                "- **True Negatives** — legitimate transactions correctly approved.\n"
+                "- **True Positives** — fraud correctly caught.\n"
+                "- **False Positives** — legitimate transactions incorrectly flagged "
+                "(causes customer friction).\n"
+                "- **False Negatives** — fraud that slipped through (causes financial loss).\n\n"
+                "*Precision* asks: of the transactions we flagged, how many were really fraud? "
+                "*Recall* asks: of all the real fraud, how much did we catch?"
+            )
     else:
         st.warning("Could not load model metrics from MLflow.")
 
     st.divider()
-    st.subheader("Feature Importance (top 14)")
+    st.subheader("What the model pays attention to")
+    st.caption("The factors the model weighs most when scoring a transaction, in plain English.")
     importance = _cached_feature_importance(model_version)
     if importance:
-        names = [f["feature"] for f in importance[:14]]
+        names = [_plain_feature(f["feature"]) for f in importance[:14]]
         values = [f["importance"] for f in importance[:14]]
         fig = go.Figure(go.Bar(
             x=values[::-1],
@@ -441,7 +634,7 @@ def page_model_performance() -> None:
             marker_color="steelblue",
         ))
         fig.update_layout(
-            xaxis_title="Importance",
+            xaxis_title="How much the model relies on this factor",
             height=450,
             margin=dict(l=10, r=10, t=30, b=10),
         )
@@ -456,6 +649,15 @@ def page_model_performance() -> None:
 
 def page_drift_monitor() -> None:
     st.title("Drift Monitor")
+
+    with st.expander("What is drift?"):
+        st.markdown(
+            "Over time, spending patterns change — new merchants appear, inflation raises "
+            "prices, and fraud tactics evolve. **'Drift'** measures how much today's "
+            "transactions differ from the data the model was trained on. We measure it with a "
+            "score called **PSI** (Population Stability Index). If drift gets too high, the "
+            "model no longer reflects reality, so RiskStream automatically retrains itself."
+        )
 
     col_btn, col_space = st.columns([1, 4])
     with col_btn:
@@ -486,11 +688,17 @@ def page_drift_monitor() -> None:
     if reports:
         st.subheader("PSI by Feature (latest run)")
 
-        names = [r["feature_name"] for r in reports]
+        raw_names = [r["feature_name"] for r in reports]
+        names = [_plain_feature(n) for n in raw_names]
         psi_vals = [r["psi_score"] for r in reports]
         colours = [
             "red" if p >= 0.2 else "orange" if p >= 0.1 else "mediumseagreen"
             for p in psi_vals
+        ]
+        # Hover shows the plain-English name + what the feature measures.
+        hovertext = [
+            f"<b>{_plain_feature(n)}</b><br>{PLAIN_FEATURE_DESC.get(n, '')}<br>PSI={p:.4f}"
+            for n, p in zip(raw_names, psi_vals)
         ]
 
         fig = go.Figure(go.Bar(
@@ -498,17 +706,25 @@ def page_drift_monitor() -> None:
             y=names[::-1],
             orientation="h",
             marker_color=colours[::-1],
+            hovertext=hovertext[::-1],
+            hoverinfo="text",
         ))
         fig.add_vline(x=0.1, line_dash="dash", line_color="orange", annotation_text="0.1 warn")
         fig.add_vline(x=0.2, line_dash="dash", line_color="red", annotation_text="0.2 retrain")
         fig.update_layout(
-            xaxis_title="PSI Score",
+            xaxis_title="How much this factor has shifted (PSI)",
             height=500,
             margin=dict(l=10, r=10, t=30, b=10),
         )
         st.plotly_chart(fig, use_container_width=True)
 
-        st.caption("🟢 < 0.1 no drift   🟡 0.1–0.2 moderate   🔴 ≥ 0.2 significant")
+        st.markdown(
+            "**How to read this:** "
+            "🟢 **Green (PSI < 0.1): Stable** — no action needed.  "
+            "🟡 **Yellow (0.1–0.2): Moderate change** — being monitored.  "
+            "🔴 **Red (≥ 0.2): Significant change** — retraining triggered.  \n"
+            "*Hover any bar to see what that factor measures.*"
+        )
 
     if len(summaries) > 1:
         st.divider()
@@ -537,6 +753,23 @@ def page_drift_monitor() -> None:
 def page_retraining_history() -> None:
     st.title("Retraining History")
 
+    st.markdown(
+        "When the model detects that fraud patterns have changed significantly, it "
+        "automatically retrains itself on fresh data. This page shows that history."
+    )
+
+    with st.expander("What happens during retraining?"):
+        st.markdown(
+            "- **Fresh data is gathered** — recent transactions become the new training set.\n"
+            "- **The model relearns spending patterns** — it rebuilds its understanding of what "
+            "normal looks like for each card.\n"
+            "- **The new model is graded** — we measure how well it catches fraud (PR-AUC) before "
+            "trusting it.\n"
+            "- **It's swapped in with zero downtime** — the live service hot-reloads the new model "
+            "so scoring never stops.\n"
+            "- **If anything fails, we keep the old model** — there's always a safe fallback."
+        )
+
     col_btn, col_space = st.columns([1, 4])
     with col_btn:
         if st.button("🔄 Trigger Retraining Now", type="secondary"):
@@ -561,6 +794,14 @@ def page_retraining_history() -> None:
         return
 
     st.subheader("Retraining Log")
+
+    def _plain_status(status: str) -> str:
+        return {
+            "COMPLETED": "✅ Successfully retrained",
+            "FAILED": "❌ Retraining failed — using previous model",
+            "IN_PROGRESS": "⏳ Retraining in progress",
+        }.get(status, status or "—")
+
     display = []
     for r in rows:
         prev = r.get("previous_pr_auc")
@@ -568,7 +809,7 @@ def page_retraining_history() -> None:
         delta = f"+{(new - prev):.4f}" if (new and prev) else "—"
         display.append({
             "Triggered": str(r.get("triggered_at", ""))[:19],
-            "Status": r.get("status", ""),
+            "Status": _plain_status(r.get("status", "")),
             "New Version": r.get("new_model_version") or "—",
             "Prev PR-AUC": f"{prev:.4f}" if prev else "—",
             "New PR-AUC": f"{new:.4f}" if new else "—",
@@ -589,10 +830,14 @@ def page_retraining_history() -> None:
             marker=dict(size=8, color="steelblue"),
             line=dict(color="steelblue"),
         ))
+        fig.add_hline(y=0.95, line_dash="dash", line_color="green",
+                      annotation_text="0.95 — Excellent", annotation_position="top left")
+        fig.add_hline(y=0.80, line_dash="dash", line_color="orange",
+                      annotation_text="0.80 — Acceptable", annotation_position="bottom left")
         fig.update_layout(
             xaxis_title="Model Version",
-            yaxis_title="PR-AUC",
-            yaxis=dict(range=[0.8, 1.0]),
+            yaxis_title="PR-AUC (higher = catches more fraud)",
+            yaxis=dict(range=[0.75, 1.0]),
             height=300,
         )
         st.plotly_chart(fig, use_container_width=True)

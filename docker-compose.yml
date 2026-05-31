@@ -41,11 +41,18 @@ services:
       --artifacts-destination /mlflow/artifacts
       --default-artifact-root mlflow-artifacts:/
       --serve-artifacts
+      --allowed-hosts mlflow:5000,mlflow,localhost,127.0.0.1,localhost:5001,127.0.0.1:5001,localhost:5000,127.0.0.1:5000
     ports:
       - "5001:5000"
     volumes:
       - mlflow_artifacts:/mlflow/artifacts
       - mlflow_backend:/mlflow/backend
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import socket; s=socket.create_connection(('localhost',5000),2); s.close()\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
 
   init:
     build:
@@ -58,7 +65,7 @@ services:
       redis:
         condition: service_healthy
       mlflow:
-        condition: service_started
+        condition: service_healthy
     environment:
       - DATABASE_URL=postgresql+psycopg2://riskstream:riskstream@postgres:5432/riskstream
       - REDIS_URL=redis://redis:6379
@@ -81,7 +88,7 @@ services:
       redis:
         condition: service_healthy
       mlflow:
-        condition: service_started
+        condition: service_healthy
       init:
         condition: service_completed_successfully
     environment:
@@ -107,6 +114,7 @@ services:
       - DATABASE_URL=postgresql+psycopg2://riskstream:riskstream@postgres:5432/riskstream
       - API_URL=http://api:8000
       - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - PYTHONPATH=/app
     volumes:
       - .:/app
     working_dir: /app

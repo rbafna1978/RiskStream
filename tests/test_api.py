@@ -20,6 +20,7 @@ from api.middleware import latency as lat_module
 from api.routers.predict import FEATURE_ORDER, _risk_level
 from api.schemas.request import TransactionRequest
 from api.schemas.response import PredictionResponse
+from features.feature_definitions import FEATURE_NAMES
 from models.serving.loader import get_feature_names
 
 
@@ -47,6 +48,9 @@ def _make_online_pipeline_mock() -> MagicMock:
         "tx_amount_avg_24h": 50.0,
         "tx_amount_std_24h": 10.0,
         "time_since_last_tx": 3600.0,
+        "tx_count_7d": 12,
+        "tx_amount_avg_7d": 48.0,
+        "tx_amount_std_7d": 9.0,
     }
     pipeline.get_merchant_features.return_value = {"merchant_tx_count_24h": 20}
     pipeline._redis = MagicMock()
@@ -231,10 +235,12 @@ def test_predict_unknown_merchant_uses_global_rate(client, valid_payload):
 def test_feature_order_matches_serving_contract():
     """FEATURE_ORDER in predict.py must exactly match get_feature_names()."""
     assert FEATURE_ORDER == get_feature_names()
-    assert len(FEATURE_ORDER) == 14
+    assert len(FEATURE_ORDER) == len(FEATURE_NAMES) + 1
 
 
 def test_feature_order_exact_sequence():
+    # Serving contract — registry features in order, anomaly_score appended last.
+    # Hardcoded as a regression guard against accidental reordering.
     expected = [
         "amount_log",
         "hour_of_day",
@@ -247,27 +253,36 @@ def test_feature_order_exact_sequence():
         "tx_amount_avg_24h",
         "tx_amount_std_24h",
         "time_since_last_tx",
+        "tx_count_7d",
+        "tx_amount_avg_7d",
+        "tx_amount_std_7d",
         "merchant_fraud_rate_historical",
         "merchant_tx_count_24h",
+        "amount_vs_avg_ratio",
+        "amount_z_score",
+        "amount_vs_7d_avg",
+        "amount_7d_z_score",
+        "tx_velocity_ratio",
+        "is_round_amount",
         "anomaly_score",
     ]
     assert FEATURE_ORDER == expected
 
 
-def test_predict_calls_iso_forest_with_13_features(client, valid_payload):
-    """Isolation forest receives the 13-feature vector, not 14."""
+def test_predict_calls_iso_forest_with_base_features(client, valid_payload):
+    """Isolation forest receives the base feature vector (no anomaly_score yet)."""
     client.post("/predict", json=valid_payload)
     call_args = app.state.iso_forest.decision_function.call_args
     X = call_args[0][0]
-    assert X.shape == (1, 13)
+    assert X.shape == (1, len(FEATURE_NAMES))
 
 
-def test_predict_calls_model_with_14_features(client, valid_payload):
-    """Calibrated model receives the 14-feature vector including anomaly_score."""
+def test_predict_calls_model_with_all_features(client, valid_payload):
+    """Calibrated model receives base features + anomaly_score."""
     client.post("/predict", json=valid_payload)
     call_args = app.state.primary_model.predict_proba.call_args
     X = call_args[0][0]
-    assert X.shape == (1, 14)
+    assert X.shape == (1, len(FEATURE_NAMES) + 1)
 
 
 # ── Latency middleware tests ───────────────────────────────────────────────────

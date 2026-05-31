@@ -22,15 +22,15 @@ class Settings(BaseSettings):
 
     # Feature pipeline
     features_output_dir: str = "data/features"
-    redis_key_ttl_seconds: int = 48 * 3600  # 48 hours
+    redis_key_ttl_seconds: int = 8 * 24 * 3600  # 8 days (7-day window + 1-day buffer)
 
     # MLflow
     mlflow_tracking_uri: str = "http://localhost:5001"
     mlflow_experiment_name: str = "riskstream-fraud-detection"
     model_name: str = "riskstream-fraud-detector"
 
-    # Serving
-    fraud_threshold: float = 0.5
+    # Serving — set to model's calibrated best-F1 threshold (0.78 for v19)
+    fraud_threshold: float = 0.78
 
     # Monitoring
     psi_drift_threshold: float = 0.2

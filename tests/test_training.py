@@ -51,7 +51,8 @@ def test_feature_selector_loads_correct_shape(tmp_path):
     path = _make_parquet(tmp_path, n=500)
     from models.training.feature_selector import load_features
     X, y, names = load_features(path)
-    assert X.shape == (500, 13), f"Expected (500, 13), got {X.shape}"
+    n_feats = len(FEATURE_NAMES)
+    assert X.shape == (500, n_feats), f"Expected (500, {n_feats}), got {X.shape}"
     assert y.shape == (500,)
     assert names == FEATURE_NAMES
 
@@ -178,7 +179,8 @@ def test_calibration_fit_returns_predict_proba():
 def test_loader_feature_names_count():
     from models.serving.loader import get_feature_names
     names = get_feature_names()
-    assert len(names) == 14, f"Expected 14, got {len(names)}"
+    expected = len(FEATURE_NAMES) + 1  # registry features + anomaly_score
+    assert len(names) == expected, f"Expected {expected}, got {len(names)}"
 
 
 def test_loader_feature_names_anomaly_score_last():
@@ -190,7 +192,7 @@ def test_loader_feature_names_anomaly_score_last():
 def test_loader_feature_names_prefix_is_feature_names():
     from models.serving.loader import get_feature_names
     names = get_feature_names()
-    assert names[:13] == FEATURE_NAMES
+    assert names[:len(FEATURE_NAMES)] == FEATURE_NAMES
 
 
 # ── load_model smoke test (requires MLflow running) ───────────────────────────

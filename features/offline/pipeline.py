@@ -28,6 +28,8 @@ from features.feature_definitions import (
     FEATURE_NAMES,
     WINDOW_1H_SECS,
     WINDOW_24H_SECS,
+    compute_7d_deviation_features,
+    compute_behavioral_deviation_features,
     compute_card_rolling_features,
     compute_std,
 )
@@ -102,6 +104,15 @@ def run_offline_pipeline(
     out_time_since_last:  list[float] = [0.0] * n
     out_merch_fraud_rate: list[float] = [0.0] * n
     out_merch_count_24h:  list[int]   = [0] * n
+    out_vs_avg_ratio:     list[float] = [1.0] * n
+    out_z_score:          list[float] = [0.0] * n
+    out_velocity_ratio:   list[float] = [0.0] * n
+    out_is_round_amount:  list[float] = [0.0] * n
+    out_tx_count_7d:      list[int]   = [0] * n
+    out_amount_avg_7d:    list[float] = [0.0] * n
+    out_amount_std_7d:    list[float] = [0.0] * n
+    out_vs_7d_avg:        list[float] = [1.0] * n
+    out_7d_z_score:       list[float] = [0.0] * n
 
     # ── Per-entity history (timestamps + amounts, sorted ascending) ──────────
     # card_id → (timestamps_list, amounts_list)
@@ -154,6 +165,32 @@ def run_offline_pipeline(
         out_amount_std_24h[i]  = rolling["tx_amount_std_24h"]
         out_time_since_last[i] = rolling["time_since_last_tx"]
 
+        # ── Behavioral deviation features ────────────────────────────────────
+        deviation = compute_behavioral_deviation_features(
+            amount=amount,
+            avg_24h=rolling["tx_amount_avg_24h"],
+            std_24h=rolling["tx_amount_std_24h"],
+            count_24h=rolling["tx_count_24h"],
+            count_1h=rolling["tx_count_1h"],
+        )
+        out_vs_avg_ratio[i]    = deviation["amount_vs_avg_ratio"]
+        out_z_score[i]         = deviation["amount_z_score"]
+        out_velocity_ratio[i]  = deviation["tx_velocity_ratio"]
+        out_is_round_amount[i] = 1.0 if (amount % 100 == 0 and amount >= 100) else 0.0
+
+        # ── 7-day behavioral baseline + personalization features ─────────────
+        out_tx_count_7d[i]   = rolling["tx_count_7d"]
+        out_amount_avg_7d[i] = rolling["tx_amount_avg_7d"]
+        out_amount_std_7d[i] = rolling["tx_amount_std_7d"]
+        deviation_7d = compute_7d_deviation_features(
+            amount=amount,
+            avg_7d=rolling["tx_amount_avg_7d"],
+            std_7d=rolling["tx_amount_std_7d"],
+            count_7d=rolling["tx_count_7d"],
+        )
+        out_vs_7d_avg[i]  = deviation_7d["amount_vs_7d_avg"]
+        out_7d_z_score[i] = deviation_7d["amount_7d_z_score"]
+
         # ── Merchant features ────────────────────────────────────────────────
         out_merch_fraud_rate[i] = merchant_fraud_rates.get(merch_id, DEFAULT_MERCHANT_FRAUD_RATE)
 
@@ -184,8 +221,17 @@ def run_offline_pipeline(
         "tx_amount_avg_24h":             out_amount_avg_24h,
         "tx_amount_std_24h":             out_amount_std_24h,
         "time_since_last_tx":            out_time_since_last,
+        "tx_count_7d":                   out_tx_count_7d,
+        "tx_amount_avg_7d":              out_amount_avg_7d,
+        "tx_amount_std_7d":              out_amount_std_7d,
         "merchant_fraud_rate_historical": out_merch_fraud_rate,
         "merchant_tx_count_24h":         out_merch_count_24h,
+        "amount_vs_avg_ratio":           out_vs_avg_ratio,
+        "amount_z_score":                out_z_score,
+        "amount_vs_7d_avg":              out_vs_7d_avg,
+        "amount_7d_z_score":             out_7d_z_score,
+        "tx_velocity_ratio":             out_velocity_ratio,
+        "is_round_amount":               out_is_round_amount,
     })
 
     pq.write_table(table, out_path, compression="snappy")
