@@ -1,8 +1,8 @@
 """
 Tests for the offline feature pipeline.
 
-Requires PostgreSQL (with 500k transactions already loaded) and the
-merchant_features table populated by compute_merchant_stats.
+Requires PostgreSQL. Loads its own transactions into the test database, so it
+does not depend on init having run or on which test module ran before it.
 Tests skip automatically when Postgres is unreachable.
 """
 
@@ -12,17 +12,16 @@ import math
 import os
 import random
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pyarrow.parquet as pq
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError
 
-TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql://riskstream:riskstream@localhost:5432/riskstream",
-)
+TEST_DB_URL = os.environ["TEST_DATABASE_URL"]  # set by conftest, never the app database
+
+N_TRANSACTIONS = 50_000
 
 PARQUET_COLUMNS = {
     "transaction_id", "is_fraud",
@@ -51,7 +50,27 @@ def db_engine():
 
 
 @pytest.fixture(scope="module")
-def ensure_merchant_stats(db_engine):
+def loaded_transactions(db_engine):
+    """50k transactions over 9 days: same per-card density as 500k over 90 days."""
+    from ingestion.loader import run_ingestion
+
+    truncate = text("TRUNCATE TABLE transactions, cards, merchant_features CASCADE")
+    with db_engine.begin() as conn:
+        conn.execute(truncate)
+    run_ingestion(
+        n_transactions=N_TRANSACTIONS,
+        start_date=date(2024, 1, 1),
+        end_date=date(2024, 1, 9),
+        database_url=TEST_DB_URL,
+        seed=42,
+    )
+    yield
+    with db_engine.begin() as conn:
+        conn.execute(truncate)
+
+
+@pytest.fixture(scope="module")
+def ensure_merchant_stats(loaded_transactions):
     """Ensure merchant_features is populated before pipeline runs."""
     from features.offline.compute_merchant_stats import compute_merchant_stats
     compute_merchant_stats(TEST_DB_URL)
@@ -70,7 +89,7 @@ def parquet_path(db_engine, ensure_merchant_stats, tmp_path_factory):
 
 def test_parquet_row_count(parquet_path):
     tbl = pq.read_table(parquet_path)
-    assert len(tbl) == 500_000, f"Expected 500,000 rows, got {len(tbl)}"
+    assert len(tbl) == N_TRANSACTIONS
 
 
 def test_parquet_has_all_columns(parquet_path):
@@ -243,7 +262,7 @@ def test_feature_parity_offline_vs_online():
 
     # Check Redis reachability
     try:
-        r = redis_lib.from_url("redis://localhost:6379/0")
+        r = redis_lib.from_url(os.environ["REDIS_URL"])
         r.ping()
     except Exception:
         pytest.skip("Redis not reachable — skipping parity test")

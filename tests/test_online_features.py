@@ -12,7 +12,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-REDIS_URL = "redis://localhost:6379/0"
+from config.settings import settings
+
+REDIS_URL = settings.redis_url
 
 TEST_CARD_ID   = "TEST_CARD_ONLINE_001"
 TEST_MERCH_ID  = "TEST_MERCH_ONLINE_001"

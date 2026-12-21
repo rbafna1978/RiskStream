@@ -18,10 +18,7 @@ from sqlalchemy.exc import OperationalError
 
 from ingestion.loader import run_ingestion
 
-TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql://riskstream:riskstream@localhost:5432/riskstream",
-)
+TEST_DB_URL = os.environ["TEST_DATABASE_URL"]  # set by conftest, never the app database
 
 _SMALL_N = 1_000
 _DATE_START = date(2024, 1, 1)

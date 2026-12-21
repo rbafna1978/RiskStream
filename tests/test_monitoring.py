@@ -247,8 +247,14 @@ class TestDetectorSummaryStructure:
             patch("monitoring.drift.detector.get_engine", return_value=mock_engine),
             patch("monitoring.drift.detector._load_merchant_fraud_rates", return_value={}),
             patch("monitoring.drift.detector._write_results"),
+            # Unpatched, this trains and registers a real model on every test run.
+            patch("monitoring.alerts.handler.trigger_retraining") as retrain,
         ):
             result = run_drift_detection(window_hours=1)
+
+        assert result["retraining_triggered"] is True
+        retrain.assert_called_once()
+        assert retrain.call_args[0][0]["drifted_features"] == result["drifted_features"]
 
         assert "run_id" in result
         assert "drifted_features" in result

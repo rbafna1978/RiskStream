@@ -16,11 +16,56 @@ not reachable, so the rest of the suite still runs in a bare environment.
 
 from __future__ import annotations
 
+import os
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 import pytest
+
+# Tests truncate tables, so they must never see the application database. Point
+# every settings consumer at a dedicated one before config.settings is imported.
+TEST_DATABASE_URL: str = os.environ.setdefault(
+    "TEST_DATABASE_URL",
+    "postgresql://riskstream:riskstream@localhost:5432/riskstream_test",
+)
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+os.environ["REDIS_URL"] = os.environ.get("TEST_REDIS_URL", "redis://localhost:6379/15")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _test_database() -> None:
+    """Create and migrate the test database. No-op when Postgres is unreachable."""
+    from pathlib import Path
+
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import OperationalError
+
+    url = make_url(TEST_DATABASE_URL)
+    if "test" not in (url.database or ""):
+        pytest.exit(f"Refusing to run: test database {url.database!r} must have 'test' in its name")
+
+    admin = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    try:
+        with admin.connect() as conn:
+            exists = conn.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :n"), {"n": url.database}
+            ).scalar()
+            if not exists:
+                conn.execute(text(f'CREATE DATABASE "{url.database}"'))
+    except OperationalError:
+        return
+    finally:
+        admin.dispose()
+
+    engine = create_engine(url)
+    migrations = Path(__file__).parent.parent / "db" / "migrations"
+    with engine.begin() as conn:
+        for path in [migrations / "init.sql", *sorted(migrations.glob("0*.sql"))]:
+            conn.exec_driver_sql(path.read_text())
+    engine.dispose()
+
 
 # Unique prefix so scenario Redis keys are isolated from any real card history.
 SCENARIO_KEY_PREFIX = "SCEN_TEST"
@@ -65,6 +110,9 @@ def live_client():
     from api.main import app
 
     with TestClient(app) as client:
+        # The test database has no merchant history. Pin the rate the scenarios were
+        # written against: MER_0001 in the committed training data (1 fraud / 780 txns).
+        client.app.state.merchant_cache = {"MER_0001": 0.001282}
         yield client
 
 

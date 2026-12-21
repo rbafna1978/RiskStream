@@ -7,23 +7,19 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from config.settings import settings
 
-_engine: Engine | None = None
-_SessionLocal: sessionmaker | None = None
+_engines: dict[str, Engine] = {}
 
 
 def get_engine(database_url: str | None = None) -> Engine:
-    global _engine
-    if _engine is None:
-        url = database_url or settings.database_url
-        _engine = create_engine(url, pool_pre_ping=True, pool_size=5, max_overflow=10)
-    return _engine
+    """Return the pooled engine for a URL (one per URL, default from settings)."""
+    url = database_url or settings.database_url
+    if url not in _engines:
+        _engines[url] = create_engine(url, pool_pre_ping=True, pool_size=5, max_overflow=10)
+    return _engines[url]
 
 
 def get_session_factory(database_url: str | None = None) -> sessionmaker:
-    global _SessionLocal
-    if _SessionLocal is None:
-        _SessionLocal = sessionmaker(bind=get_engine(database_url), autocommit=False, autoflush=False)
-    return _SessionLocal
+    return sessionmaker(bind=get_engine(database_url), autocommit=False, autoflush=False)
 
 
 @contextmanager
