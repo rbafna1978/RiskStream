@@ -15,6 +15,7 @@ import mlflow.sklearn
 
 from config.settings import settings
 from features.feature_definitions import FEATURE_NAMES
+from models.serving.fast_forest import FlatIsolationForest
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +98,7 @@ def load_isolation_forest(
     run_id = latest.run_id
     iso_uri = f"runs:/{run_id}/isolation_forest"
     logger.info("Loading isolation forest from run %s", run_id)
-    _cached_iso_forest = mlflow.sklearn.load_model(iso_uri)
+    _cached_iso_forest = FlatIsolationForest(mlflow.sklearn.load_model(iso_uri))
     logger.info("Isolation forest loaded and cached.")
     return _cached_iso_forest
 
