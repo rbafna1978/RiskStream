@@ -88,6 +88,12 @@ def _compute_merchant_stats() -> None:
     logger.info("Merchant stats computed for %d merchants.", n)
 
 
+def _backfill_redis() -> None:
+    logger.info("Backfilling Redis with the last 7 days of transactions…")
+    from features.online.backfill import backfill_redis
+    logger.info("Redis backfill complete: %d transactions.", backfill_redis())
+
+
 def _run_offline_pipeline() -> None:
     logger.info("Running offline feature pipeline (→ training_features.parquet)…")
     from features.offline.pipeline import run_offline_pipeline
@@ -159,6 +165,9 @@ def main() -> None:
 
     # ── Step 4: Merchant stats (always — fast upsert) ────────────
     _compute_merchant_stats()
+
+    # ── Step 4b: Online store (always — idempotent) ──────────────
+    _backfill_redis()
 
     # ── Step 5: Offline feature pipeline (always — fast) ─────────
     _run_offline_pipeline()
