@@ -42,3 +42,21 @@ def test_loader_serves_the_flat_forest(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(loader.mlflow.sklearn, "load_model", lambda _: fitted)
     monkeypatch.setattr(loader, "_cached_iso_forest", None)
     assert isinstance(loader.load_isolation_forest(), FlatIsolationForest)
+
+
+def test_loaded_model_predicts_on_one_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Starting a thread pool to score one row costs more than scoring it."""
+    from xgboost import XGBClassifier
+
+    from models.serving import loader
+    from models.training.calibration import PlattCalibratedClassifier
+
+    rng = np.random.default_rng(0)
+    X, y = rng.random((400, 4)), rng.integers(0, 2, 400)
+    model = PlattCalibratedClassifier(XGBClassifier(n_estimators=5, n_jobs=-1).fit(X, y)).fit(X, y)
+    before = model.predict_proba(X)
+    monkeypatch.setattr(loader.mlflow.sklearn, "load_model", lambda _: model)
+
+    served = loader.load_model_version("m", "1")
+    assert served.base_model.n_jobs == 1
+    np.testing.assert_array_equal(served.predict_proba(X), before)

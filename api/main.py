@@ -10,6 +10,7 @@ Startup sequence:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -25,6 +26,7 @@ from api.middleware.latency import (
     get_latency_percentiles,
     get_request_count,
 )
+from api.prediction_log import PredictionLog
 from api.routers import admin, predict
 from config.settings import settings
 from features.online.pipeline import OnlinePipeline
@@ -67,6 +69,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.merchant_cache = merchant_cache
     app.state.global_fraud_rate = global_fraud_rate
     app.state.online_pipeline = online_pipeline
+    app.state.prediction_log = PredictionLog()
+    log_task = asyncio.create_task(app.state.prediction_log.run())
 
     scheduler = create_scheduler()
     scheduler.start()
@@ -76,6 +80,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
     scheduler.shutdown(wait=False)
+    log_task.cancel()
+    await asyncio.gather(log_task, return_exceptions=True)
     online_pipeline._redis.close()
     logger.info("API shutdown complete")
 

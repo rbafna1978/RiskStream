@@ -206,19 +206,19 @@ async def predict(request: Request, body: TransactionRequest) -> PredictionRespo
 
     latency_ms = (time.perf_counter() - t_start) * 1000.0
 
-    # ── 11. Prediction log — non-blocking, never delays response ─────────────
-    asyncio.create_task(
-        _log_prediction_task(
-            transaction_id=str(body.transaction_id),
-            card_id=body.card_id,
-            merchant_id=body.merchant_id,
-            amount=body.amount,
-            fraud_score=fraud_score,
-            is_fraud=is_fraud,
-            risk_level=_risk_level(fraud_score),
-            model_version=state.primary_version,
-            latency_ms=latency_ms,
-        )
+    # ── 11. Prediction log — buffered, written in batches off the request path ─
+    state.prediction_log.add(
+        {
+            "txn_id": str(body.transaction_id),
+            "card_id": body.card_id,
+            "merchant_id": body.merchant_id,
+            "amount": round(body.amount, 2),
+            "fraud_score": round(fraud_score, 6),
+            "is_fraud": is_fraud,
+            "risk_level": _risk_level(fraud_score),
+            "model_version": state.primary_version,
+            "latency_ms": round(latency_ms, 3),
+        }
     )
 
     return PredictionResponse(
@@ -270,70 +270,6 @@ async def _shadow_task(
         )
     except Exception:
         logger.exception("Shadow scoring failed for transaction %s", transaction_id)
-
-
-async def _log_prediction_task(
-    transaction_id: str,
-    card_id: str,
-    merchant_id: str,
-    amount: float,
-    fraud_score: float,
-    is_fraud: bool,
-    risk_level: str,
-    model_version: str,
-    latency_ms: float,
-) -> None:
-    try:
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(
-            None,
-            partial(
-                _write_prediction_log,
-                transaction_id, card_id, merchant_id, amount,
-                fraud_score, is_fraud, risk_level, model_version, latency_ms,
-            ),
-        )
-    except Exception:
-        logger.exception("Failed to write prediction_log for %s", transaction_id)
-
-
-def _write_prediction_log(
-    transaction_id: str,
-    card_id: str,
-    merchant_id: str,
-    amount: float,
-    fraud_score: float,
-    is_fraud: bool,
-    risk_level: str,
-    model_version: str,
-    latency_ms: float,
-) -> None:
-    from db.session import get_engine
-
-    engine = get_engine()
-    with engine.connect() as conn:
-        conn.execute(
-            text("""
-                INSERT INTO prediction_log
-                    (transaction_id, card_id, merchant_id, amount, fraud_score,
-                     is_fraud, risk_level, model_version, latency_ms)
-                VALUES
-                    (:txn_id, :card_id, :merchant_id, :amount, :fraud_score,
-                     :is_fraud, :risk_level, :model_version, :latency_ms)
-            """),
-            dict(
-                txn_id=transaction_id,
-                card_id=card_id,
-                merchant_id=merchant_id,
-                amount=round(amount, 2),
-                fraud_score=round(fraud_score, 6),
-                is_fraud=is_fraud,
-                risk_level=risk_level,
-                model_version=model_version,
-                latency_ms=round(latency_ms, 3),
-            ),
-        )
-        conn.commit()
 
 
 def _write_shadow_prediction(

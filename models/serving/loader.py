@@ -23,6 +23,16 @@ _cached_model: Any | None = None
 _cached_iso_forest: Any | None = None
 
 
+def _load_for_serving(model_uri: str) -> Any:
+    """Load a calibrated model set up for single-row requests.
+
+    Training leaves n_jobs=-1, which starts a thread pool to score one row.
+    """
+    model = mlflow.sklearn.load_model(model_uri)
+    model.base_model.set_params(n_jobs=1)
+    return model
+
+
 def load_model(
     model_name: str = "riskstream-fraud-detector",
     stage: str = "latest",
@@ -58,7 +68,7 @@ def load_model(
         model_uri = f"models:/{model_name}/{stage}"
         logger.info("Loading model %s stage/version %s", model_name, stage)
 
-    _cached_model = mlflow.sklearn.load_model(model_uri)
+    _cached_model = _load_for_serving(model_uri)
     logger.info("Model loaded and cached.")
     return _cached_model
 
@@ -71,7 +81,7 @@ def load_model_version(model_name: str, version: str) -> Any:
     mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
     model_uri = f"models:/{model_name}/{version}"
     logger.info("Loading model %s version %s (shadow)", model_name, version)
-    return mlflow.sklearn.load_model(model_uri)
+    return _load_for_serving(model_uri)
 
 
 def load_isolation_forest(
