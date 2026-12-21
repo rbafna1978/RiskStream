@@ -14,3 +14,7 @@ build/
 .ruff_cache/
 *.log
 .venv/
+
+# Load test input, exported from Postgres
+loadtest/payloads.json
+.DS_Store
