@@ -1,0 +1,43 @@
+name: CI
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: docker compose up -d --wait postgres redis mlflow
+      # The scenario tests score against a registered model. Train it from the committed
+      # features, which also re-checks the PR-AUC quoted in the README.
+      - run: python -m models.training.train
+      - name: Full test suite (a skipped test fails the build)
+        run: scripts/test.sh
+        env:
+          PYTEST: pytest
+          TAIL: 40
+
+  load-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the full stack the way the README says to
+        run: docker compose up -d --build
+      - name: Wait for the API
+        run: timeout 120 sh -c 'until curl -sf localhost:8000/health; do sleep 2; done'
+      - run: docker compose exec -T api python -m loadtest.make_payloads
+      - name: 50 requests/s for 20 s, p99 must stay under 50 ms with no errors
+        run: loadtest/run.sh ci 50 20
+        env:
+          MAX_P99: "50"
+      - if: failure()
+        run: docker compose logs --tail 80 init api
