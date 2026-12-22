@@ -93,7 +93,9 @@ async def reload_model(request: Request) -> dict:
 
     state = request.app.state
     try:
-        new_model, new_iso, new_version = reload_primary_model(settings.model_name)
+        new_model, new_iso, new_version = await asyncio.to_thread(
+            reload_primary_model, settings.model_name
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Reload failed: {exc}") from exc
 

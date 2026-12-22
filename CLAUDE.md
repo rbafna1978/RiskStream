@@ -91,11 +91,12 @@ RiskStream/
   distributions), PostgreSQL schema + ingestion loader, Docker Compose (Postgres + Redis),
   idempotent batch insertion, full test suite passing.
 - **Phase 2 ✅** — Offline feature pipeline (point-in-time correct, 500k rows → Parquet in
-  ~1s), online Redis pipeline (sorted-set rolling aggregates, pipelined commands, 48h TTL),
+  ~1s), online Redis pipeline (sorted-set rolling aggregates, pipelined commands, 8-day TTL),
   shared feature registry preventing training/serving skew, merchant fraud rate lookup table,
   feature parity verified (offline == online within 1e-6), latency benchmark passing (< 5ms).
 - **Phase 3 ✅** — XGBoost + Isolation Forest trained, Platt calibrated,
-  PR-AUC=0.9588, registered in MLflow as riskstream-fraud-detector v1,
+  PR-AUC=0.9588 at the time (v1, 14 features). Current: v21, PR-AUC=0.9373 on the
+  shipped split and 0.9287 held out, 22 engineered features + anomaly score,
   14/14 tests passing.
 - **Phase 4 ✅** — FastAPI inference endpoint (POST /predict, p99 < 50ms target),
   shadow deployment (enable/disable/status via /admin, results in shadow_predictions table),
@@ -115,7 +116,11 @@ RiskStream/
   prediction_log table (async fire-and-forget logging on every /predict call), 5-page Streamlit
   dashboard (System Overview, Live Scoring, Model Performance, Drift Monitor, Retraining History),
   /admin/retrain manual trigger endpoint, Dockerfile.init + Dockerfile.dashboard,
-  complete README rewrite. This is the final phase — project complete.
+  complete README rewrite. 
+- **Production readiness (Dec 2026)** — tests isolated from the app database (`scripts/test.sh`),
+  k6 load test (`loadtest/`), hot path optimised (p99 < 50ms up to 1,000 rps on an M5, was 225),
+  Redis backfill at init, rate limit + admin token, GitHub Actions CI, AWS scripts (`deploy/`).
+  Numbers and how to reproduce them are in README.md.
 
 ## Known Decisions + Reasons (Do Not Revisit These)
 - Synthetic data calibrated to Kaggle CC fraud statistics — not piped directly to avoid

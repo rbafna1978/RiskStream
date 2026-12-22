@@ -21,8 +21,10 @@ compose up -d --wait postgres redis
 loaded=$(compose exec -T postgres psql -U riskstream -tAc "SELECT 1 FROM transactions LIMIT 1")
 if [ "$loaded" != 1 ]; then
   echo "Loading database and model registry"
-  gunzip -c deploy/seed/db.sql.gz | compose exec -T postgres psql -q -v ON_ERROR_STOP=1 -U riskstream >/dev/null
+  # The database goes last and in one transaction: the check above reads it, so a
+  # failed attempt is retried in full.
   compose run --rm --no-deps -T --entrypoint sh mlflow -c "tar xzf - -C /mlflow" <deploy/seed/mlflow.tgz
+  gunzip -c deploy/seed/db.sql.gz | compose exec -T postgres psql -q -1 -v ON_ERROR_STOP=1 -U riskstream >/dev/null
 fi
 compose up -d
 # Weekly: keep card history current. See scripts/refresh_demo.py.
