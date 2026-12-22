@@ -51,6 +51,8 @@ def test_run_survives_a_failed_write_and_flushes_on_stop() -> None:
     batches: list[int] = []
 
     def write(rows: list[dict]) -> None:
+        if rows[0]["card_id"] != "LOG_CARD":
+            return  # the session-wide app from the scenario tests is flushing its own log
         batches.append(len(rows))
         if len(batches) == 1:
             raise RuntimeError("db down")
