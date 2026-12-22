@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import uuid
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from sqlalchemy import text
 
 from api.schemas.response import ShadowStatusResponse
@@ -12,7 +13,16 @@ from config.settings import settings
 from models.serving.loader import load_model_version
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/admin", tags=["admin"])
+
+
+async def require_admin_token(x_admin_token: str = Header(default="")) -> None:
+    """These routes retrain and swap models. Open only when no token is configured."""
+    expected = settings.admin_token
+    if expected and not secrets.compare_digest(x_admin_token.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Missing or wrong X-Admin-Token")
+
+
+router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin_token)])
 
 
 @router.post("/shadow/enable")

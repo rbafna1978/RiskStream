@@ -72,7 +72,11 @@ def _get_run_pr_auc(run_id: str) -> float | None:
 def _call_reload_endpoint() -> None:
     try:
         import httpx
-        resp = httpx.post(f"{settings.api_base_url}/admin/reload", timeout=10.0)
+        resp = httpx.post(
+            f"{settings.api_base_url}/admin/reload",
+            headers={"X-Admin-Token": settings.admin_token},
+            timeout=10.0,
+        )
         if resp.status_code == 200:
             data = resp.json()
             logger.info("Hot-swap successful — new primary model version: %s", data.get("new_version"))

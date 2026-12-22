@@ -38,5 +38,10 @@ class Settings(BaseSettings):
     baseline_path: str = "data/monitoring/baseline.json"
     api_base_url: str = "http://localhost:8000"
 
+    # Public deployment. The defaults suit local use; docker-compose.prod.yml sets all three.
+    rate_limit_per_minute: int = 0  # per client on /predict, 0 = off
+    admin_token: str = ""  # required in X-Admin-Token on /admin/* when set
+    public_demo: bool = False  # hides the dashboard's admin buttons
+
 
 settings = Settings()

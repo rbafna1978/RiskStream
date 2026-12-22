@@ -16,10 +16,11 @@ from functools import partial
 from uuid import UUID
 
 import numpy as np
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import text
 
 from api.middleware.latency import increment_fraud, increment_request
+from api.middleware.rate_limit import limit_predictions
 from api.schemas.request import TransactionRequest
 from api.schemas.response import PredictionResponse
 from config.settings import settings
@@ -36,7 +37,7 @@ router = APIRouter(tags=["predict"])
 FEATURE_ORDER: list[str] = get_feature_names()
 
 
-@router.post("/predict", response_model=PredictionResponse)
+@router.post("/predict", response_model=PredictionResponse, dependencies=[Depends(limit_predictions)])
 async def predict(request: Request, body: TransactionRequest) -> PredictionResponse:
     t_start = time.perf_counter()
     state = request.app.state

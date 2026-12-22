@@ -26,6 +26,7 @@ from api.middleware.latency import (
     get_latency_percentiles,
     get_request_count,
 )
+from api.middleware.rate_limit import FixedWindowLimiter
 from api.prediction_log import PredictionLog
 from api.routers import admin, predict
 from config.settings import settings
@@ -70,6 +71,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.global_fraud_rate = global_fraud_rate
     app.state.online_pipeline = online_pipeline
     app.state.prediction_log = PredictionLog()
+    app.state.limiter = FixedWindowLimiter()
     log_task = asyncio.create_task(app.state.prediction_log.run())
 
     scheduler = create_scheduler()
