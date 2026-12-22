@@ -201,7 +201,7 @@ def test_predict_low_fraud_score_returns_low_risk(client, valid_payload):
 
 def test_predict_high_fraud_score_returns_high_risk(client, valid_payload):
     app.state.primary_model = _make_model_mock(fraud_prob=0.95)
-    resp = client.post("/predict", json=valid_payload)
+    resp = client.post("/predict", json={**valid_payload, "amount": 150.0})
     assert resp.json()["risk_level"] == "HIGH"
     assert resp.json()["is_fraud"] is True
 
@@ -233,6 +233,19 @@ def test_predict_ignores_merchant_labels_that_had_not_arrived(client, valid_payl
 def test_predict_unknown_merchant_uses_the_training_default(client, valid_payload):
     """Training sees 0.0 for a merchant with no labels, so serving must send the same."""
     assert _served_merchant_rate(client, {**valid_payload, "merchant_id": "UNKNOWN"}) == 0.0
+
+
+@pytest.mark.parametrize("tx_last_hour, expected", [(2, 0.25), (3, 0.8)])
+def test_charge_matching_card_baseline_is_not_flagged_unless_bursting(
+    client, valid_payload, tx_last_hour, expected
+):
+    """A usual amount is capped whatever the model says. A burst of them could be card testing."""
+    app.state.primary_model = _make_model_mock(0.8)
+    pipeline = app.state.online_pipeline
+    pipeline.get_card_features.return_value = {
+        **pipeline.get_card_features.return_value, "tx_count_1h": tx_last_hour,
+    }
+    assert client.post("/predict", json=valid_payload).json()["fraud_score"] == expected
 
 
 # ── Feature order test ────────────────────────────────────────────────────────
@@ -321,7 +334,7 @@ def test_request_counter_increments(client, valid_payload):
 
 def test_fraud_counter_increments_on_fraud(client, valid_payload):
     app.state.primary_model = _make_model_mock(fraud_prob=0.99)
-    client.post("/predict", json=valid_payload)
+    client.post("/predict", json={**valid_payload, "amount": 150.0})
     assert lat_module.get_fraud_rate() == 1.0
 
 

@@ -146,14 +146,15 @@ async def predict(request: Request, body: TransactionRequest) -> PredictionRespo
     if override_fired:
         fraud_score = max(fraud_score, 0.95)
 
-    # Personalization damp: a high-utilisation charge that is entirely consistent
-    # with the card's own 7-day baseline is not fraud, even if its absolute
-    # limit-ratio looks large in the population. Requires an established baseline
-    # and that no hard rule above fired.
+    # Personalization damp: a charge in line with the card's own 7-day baseline is
+    # not fraud, even if it looks odd in the population. Without this, a card that
+    # always spends $500 depends on training luck, because nearly every round amount
+    # in the training data is fraud. Skipped during a burst of charges, since card
+    # testing is a run of similar small amounts.
     consistent_with_baseline = (
         not override_fired
         and count_7d >= 5
-        and amount_to_limit_ratio > 0.30
+        and int(card_feats["tx_count_1h"]) <= 2
         and ratio_7d < 1.5
         and z_7d < 2.0
     )

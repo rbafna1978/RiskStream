@@ -146,7 +146,7 @@ Reproduce with `python -m scripts.evaluate_model`, which reads the committed fea
 
 **Isolation Forest as a feature.** The anomaly score goes into XGBoost as an input, so the model learns how much weight to give it.
 
-**Rules on top of the model.** `api/routers/predict.py` raises the score for spending far above the card's average, 15 or more transactions in an hour, or an amount over the credit limit. It also caps the score for cards with little history. The PR-AUC figures measure the model alone, without these rules.
+**Rules on top of the model.** `api/routers/predict.py` raises the score for spending far above the card's average, 15 or more transactions in an hour, or an amount over the credit limit. It also caps the score for cards with little history. A charge in line with the card's own 7-day average is capped low, unless the card has made more than two transactions in the last hour. The PR-AUC figures measure the model alone, without these rules.
 
 **Hot path.** Scoring reads Redis and memory. Merchant label history is loaded at startup and refreshed daily, and Postgres writes happen in the background. If Postgres is down, up to 10,000 rows wait in memory and later ones are dropped and counted.
 
