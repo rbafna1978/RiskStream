@@ -45,7 +45,7 @@ def fit(
     Wrap a pre-fitted XGBoost model with Platt scaling.
 
     X_cal / y_cal should be held-out data the XGBoost model has NOT been
-    trained on (typically the test split).
+    trained on (the validation split).
 
     Returns a PlattCalibratedClassifier whose predict_proba returns
     shape (n, 2) — column 1 is the fraud probability.

@@ -101,42 +101,33 @@ def test_feature_selector_feature_order_is_stable(tmp_path):
     assert names == FEATURE_NAMES
 
 
-# ── Train/test split stratification ──────────────────────────────────────────
+# ── Train/validation/test split ───────────────────────────────────────────────
 
-def test_stratified_split_preserves_fraud_rate():
-    rng = np.random.default_rng(2)
-    n = 5000
-    fraud_rate = 0.05  # higher rate so stratification is meaningful with n=5000
-    y = (rng.random(n) < fraud_rate).astype(int)
-    X = rng.random((n, 13))
+def test_split_is_chronological_and_disjoint():
+    from models.training.train import split_by_time
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.20, stratify=y, random_state=42
-    )
-
-    original_rate = y.mean()
-    train_rate    = y_train.mean()
-    test_rate     = y_test.mean()
-
-    # Both splits should be within 20% relative error of the original rate
-    assert abs(train_rate - original_rate) / (original_rate + 1e-9) < 0.20, (
-        f"Train fraud rate {train_rate:.4%} too far from {original_rate:.4%}"
-    )
-    assert abs(test_rate - original_rate) / (original_rate + 1e-9) < 0.20, (
-        f"Test fraud rate {test_rate:.4%} too far from {original_rate:.4%}"
-    )
+    X = np.arange(1000).reshape(-1, 1)
+    train, val, test = split_by_time(X, np.zeros(1000, dtype=int))
+    assert [len(p[1]) for p in (train, val, test)] == [640, 160, 200]
+    assert np.concatenate([p[0] for p in (train, val, test)]).ravel().tolist() == list(range(1000))
 
 
-def test_split_sizes():
-    rng = np.random.default_rng(3)
-    n = 1000
-    y = (rng.random(n) < 0.02).astype(int)
-    X = rng.random((n, 13))
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.20, stratify=y, random_state=42
-    )
-    assert len(X_train) == 800
-    assert len(X_test)  == 200
+def test_nothing_fitted_depends_on_the_test_set():
+    """Scramble the newest 20% entirely. Trees, calibration and threshold must not move."""
+    from models.training.train import fit_models
+
+    rng = np.random.default_rng(4)
+    X = rng.random((3000, 4))
+    y = (X[:, 0] + rng.normal(0, 0.1, 3000) > 0.9).astype(int)
+    X2, y2 = X.copy(), y.copy()
+    X2[2400:], y2[2400:] = rng.random((600, 4)) * 9, 1 - y[2400:]
+
+    a, b = fit_models(X, y, seed=0), fit_models(X2, y2, seed=0)
+    probe = a.with_anomaly(X[:500])
+    np.testing.assert_array_equal(probe, b.with_anomaly(X[:500]))
+    np.testing.assert_array_equal(a.calibrated.predict_proba(probe), b.calibrated.predict_proba(probe))
+    assert a.xgb.best_iteration == b.xgb.best_iteration
+    assert a.threshold == b.threshold
 
 
 # ── Calibration sanity check ──────────────────────────────────────────────────

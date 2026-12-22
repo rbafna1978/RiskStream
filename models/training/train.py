@@ -3,12 +3,12 @@ Main training entrypoint for the RiskStream fraud detector.
 
 Training sequence:
   1. Load + validate features (feature_selector)
-  2. Stratified 80/20 train/test split
+  2. Split by time: 64% train, 16% validation, 20% test
   3. Isolation Forest anomaly score as engineered feature
-  4. XGBoost with scale_pos_weight + early stopping
-  5. Platt calibration on test set
+  4. XGBoost with scale_pos_weight + early stopping on validation
+  5. Platt calibration and decision threshold on validation
   6. Calibration sanity check
-  7. Full evaluation suite
+  7. Evaluation on the test set, which nothing above has read
   8. MLflow logging + model registry
 
 Run:
@@ -17,19 +17,19 @@ Run:
 
 from __future__ import annotations
 
-import json
 import logging
+from dataclasses import dataclass
 
 import mlflow
 import mlflow.sklearn
 import numpy as np
 from sklearn.ensemble import IsolationForest
-from sklearn.model_selection import train_test_split
 from xgboost import XGBClassifier
 
 from config.settings import settings
 from models.training import calibration as cal_module
-from models.training.evaluator import evaluate
+from models.training.calibration import PlattCalibratedClassifier
+from models.training.evaluator import best_f1_threshold, evaluate
 from models.training.feature_selector import load_features
 
 logger = logging.getLogger(__name__)
@@ -73,6 +73,67 @@ def build_xgb_params(scale_pos_weight: float, seed: int) -> dict:
     }
 
 
+Split = tuple[np.ndarray, np.ndarray]
+
+
+def split_by_time(X: np.ndarray, y: np.ndarray) -> tuple[Split, Split, Split]:
+    """
+    Oldest 64% train, next 16% validation, newest 20% test. Rows must be in time order.
+
+    A random split would leak: merchant_fraud_rate_historical in a late training row
+    is built from the labels of earlier rows, some of which would be in the test set.
+    """
+    val_start, test_start = int(len(y) * 0.64), int(len(y) * 0.80)
+    return (
+        (X[:val_start], y[:val_start]),
+        (X[val_start:test_start], y[val_start:test_start]),
+        (X[test_start:], y[test_start:]),
+    )
+
+
+@dataclass
+class FittedModels:
+    iso_forest: IsolationForest
+    xgb: XGBClassifier
+    calibrated: PlattCalibratedClassifier
+    threshold: float
+    scale_pos_weight: float
+
+    def with_anomaly(self, X: np.ndarray) -> np.ndarray:
+        """Append the anomaly score. Higher = more anomalous (negated decision_function)."""
+        return np.column_stack([X, -self.iso_forest.decision_function(X)])
+
+
+def fit_models(X: np.ndarray, y: np.ndarray, seed: int) -> FittedModels:
+    """
+    Fit on the train split. Early stopping, calibration and the decision threshold
+    use the validation split. The test split is never read here.
+    """
+    (X_train, y_train), (X_val, y_val), _ = split_by_time(X, y)
+    logger.info(
+        "Split — train: %d rows (%d fraud)  validation: %d rows (%d fraud)",
+        len(y_train), y_train.sum(), len(y_val), y_val.sum(),
+    )
+
+    iso_forest = IsolationForest(contamination=0.002, random_state=seed, n_jobs=-1)
+    iso_forest.fit(X_train)
+
+    n_pos = int((y_train == 1).sum())
+    scale_pos_weight = (len(y_train) - n_pos) / n_pos
+    xgb = XGBClassifier(**build_xgb_params(scale_pos_weight, seed))
+    fitted = FittedModels(iso_forest, xgb, PlattCalibratedClassifier(xgb), 0.5, scale_pos_weight)
+
+    X_val_full = fitted.with_anomaly(X_val)
+    xgb.fit(fitted.with_anomaly(X_train), y_train, eval_set=[(X_val_full, y_val)], verbose=False)
+    logger.info("XGBoost best iteration: %d", xgb.best_iteration)
+
+    fitted.calibrated = cal_module.fit(xgb, X_val_full, y_val)
+    val_probs = fitted.calibrated.predict_proba(X_val_full)[:, 1]
+    _verify_calibration_sanity(val_probs, y_val)
+    fitted.threshold = best_f1_threshold(y_val, val_probs)
+    return fitted
+
+
 # ── Training pipeline ─────────────────────────────────────────────────────────
 
 def run_training(parquet_path: str | None = None) -> tuple[str, str]:
@@ -91,65 +152,18 @@ def run_training(parquet_path: str | None = None) -> tuple[str, str]:
     X, y, feature_names = load_features(parquet_path)
     logger.info("Feature names (serving contract): %s", feature_names)
 
-    # ── Step 2: Train/test split ──────────────────────────────────────────────
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.20, stratify=y, random_state=seed
-    )
-    logger.info(
-        "Split — train: %d rows (fraud=%.4f%%)  test: %d rows (fraud=%.4f%%)",
-        len(y_train), 100 * y_train.mean(),
-        len(y_test),  100 * y_test.mean(),
-    )
-
-    # ── Step 3: Isolation Forest anomaly score ────────────────────────────────
-    logger.info("Training Isolation Forest (contamination=0.002)…")
-    iso_forest = IsolationForest(
-        contamination=0.002,
-        random_state=seed,
-        n_jobs=-1,
-    )
-    iso_forest.fit(X_train)
-
-    # Higher score = more anomalous (negate decision_function)
-    anomaly_train = -iso_forest.decision_function(X_train)
-    anomaly_test  = -iso_forest.decision_function(X_test)
-
-    X_train_full = np.column_stack([X_train, anomaly_train])
-    X_test_full  = np.column_stack([X_test,  anomaly_test])
+    # ── Steps 2-6: Split by time, fit on train, tune on validation ────────────
+    fitted = fit_models(X, y, seed)
+    iso_forest, xgb_model, calibrated_model = fitted.iso_forest, fitted.xgb, fitted.calibrated
     feature_names_full = feature_names + ["anomaly_score"]
 
-    logger.info("Added anomaly_score feature. Total features: %d", len(feature_names_full))
-
-    # ── Step 4: Class imbalance weight ────────────────────────────────────────
-    n_neg = int((y_train == 0).sum())
-    n_pos = int((y_train == 1).sum())
-    scale_pos_weight = n_neg / n_pos
-    logger.info(
-        "Class imbalance — neg=%d  pos=%d  scale_pos_weight=%.2f",
-        n_neg, n_pos, scale_pos_weight,
-    )
-
-    # ── Step 5: XGBoost ───────────────────────────────────────────────────────
-    logger.info("Training XGBoost…")
-    xgb_params = build_xgb_params(scale_pos_weight, seed)
-    xgb_model = XGBClassifier(**xgb_params)
-    xgb_model.fit(
-        X_train_full, y_train,
-        eval_set=[(X_test_full, y_test)],
-        verbose=False,
-    )
-    logger.info("XGBoost best iteration: %d", xgb_model.best_iteration)
-
-    # ── Step 6: Platt calibration ─────────────────────────────────────────────
-    logger.info("Fitting Platt calibration on test set…")
-    calibrated_model = cal_module.fit(xgb_model, X_test_full, y_test)
-
-    probs_test = calibrated_model.predict_proba(X_test_full)[:, 1]
-    _verify_calibration_sanity(probs_test, y_test)
-
-    # ── Step 7: Evaluation ────────────────────────────────────────────────────
+    # ── Step 7: Evaluation, the only use of the test set ──────────────────────
     logger.info("Running evaluation suite…")
-    result = evaluate(calibrated_model, xgb_model, X_test_full, y_test, feature_names_full)
+    X_test, y_test = split_by_time(X, y)[2]
+    result = evaluate(
+        calibrated_model, xgb_model, fitted.with_anomaly(X_test), y_test,
+        feature_names_full, fitted.threshold,
+    )
 
     if result.metrics["pr_auc"] < 0.70:
         logger.warning(
@@ -168,9 +182,9 @@ def run_training(parquet_path: str | None = None) -> tuple[str, str]:
         run_id = run.info.run_id
 
         # Hyperparameters
-        loggable_params = {k: v for k, v in xgb_params.items()
+        loggable_params = {k: v for k, v in build_xgb_params(fitted.scale_pos_weight, seed).items()
                            if not isinstance(v, float) or not (v != v)}  # exclude NaN
-        loggable_params["scale_pos_weight"] = round(scale_pos_weight, 4)
+        loggable_params["scale_pos_weight"] = round(fitted.scale_pos_weight, 4)
         loggable_params["best_iteration"]   = xgb_model.best_iteration
         loggable_params["iso_contamination"] = 0.002
         mlflow.log_params(loggable_params)
@@ -204,7 +218,7 @@ def run_training(parquet_path: str | None = None) -> tuple[str, str]:
     print(f"Model version: {model_version}")
     print(f"PR-AUC:        {result.metrics['pr_auc']:.4f}")
     print(f"ROC-AUC:       {result.metrics['roc_auc']:.4f}")
-    print(f"Best F1:       {result.metrics['best_f1']:.4f} "
+    print(f"F1:            {result.metrics['best_f1']:.4f} "
           f"(threshold={result.metrics['best_threshold']:.2f})")
     print(f"{'='*60}\n")
 

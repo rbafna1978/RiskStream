@@ -39,15 +39,26 @@ class EvaluationResult:
     confusion_matrix_png_path: str = ""
 
 
+def best_f1_threshold(y: np.ndarray, probs: np.ndarray) -> float:
+    """Threshold with the highest F1, in steps of 0.01."""
+    grid = np.arange(0.01, 0.99, 0.01)
+    scores = [f1_score(y, probs >= t, zero_division=0) for t in grid]
+    return float(round(grid[int(np.argmax(scores))], 2))
+
+
 def evaluate(
     calibrated_model: Any,
     xgb_model: XGBClassifier,
     X_test: np.ndarray,
     y_test: np.ndarray,
     feature_names: list[str],
+    best_threshold: float,
 ) -> EvaluationResult:
     """
     Compute the full evaluation suite and persist artifacts to temp files.
+
+    best_threshold must come from validation data, so the "best" metrics are not
+    tuned on the rows they are measured on.
     """
     probs = calibrated_model.predict_proba(X_test)[:, 1]
 
@@ -64,18 +75,10 @@ def evaluate(
     precision_05 = float(precision_score(y_test, preds_05, zero_division=0))
     recall_05    = float(recall_score(y_test, preds_05, zero_division=0))
 
-    # ── Optimal F1 threshold sweep ────────────────────────────────────────────
-    best_f1        = 0.0
-    best_threshold = 0.5
-    for t in np.arange(0.01, 0.99, 0.01):
-        preds_t = (probs >= t).astype(int)
-        f1_t = float(f1_score(y_test, preds_t, zero_division=0))
-        if f1_t > best_f1:
-            best_f1        = f1_t
-            best_threshold = float(t)
-
+    # ── Metrics at the threshold chosen on validation ─────────────────────────
     preds_best = (probs >= best_threshold).astype(int)
     precision_best = float(precision_score(y_test, preds_best, zero_division=0))
+    best_f1        = float(f1_score(y_test, preds_best, zero_division=0))
     recall_best    = float(recall_score(y_test, preds_best, zero_division=0))
 
     logger.info(

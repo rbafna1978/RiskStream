@@ -29,8 +29,8 @@ class Settings(BaseSettings):
     mlflow_experiment_name: str = "riskstream-fraud-detection"
     model_name: str = "riskstream-fraud-detector"
 
-    # Serving — set to model's calibrated best-F1 threshold (0.78 for v19)
-    fraud_threshold: float = 0.78
+    # Serving — best F1 on the validation split (models/training/evaluation.json)
+    fraud_threshold: float = 0.84
 
     # Monitoring
     psi_drift_threshold: float = 0.2
