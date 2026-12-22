@@ -52,6 +52,27 @@ def _verify_calibration_sanity(fraud_probs: np.ndarray, y: np.ndarray) -> None:
         )
 
 
+def build_xgb_params(scale_pos_weight: float, seed: int) -> dict:
+    """Hyperparameters, shared with scripts/evaluate_model.py so it measures this model."""
+    return {
+        "n_estimators":       500,
+        "max_depth":          6,
+        "learning_rate":      0.05,
+        "subsample":          0.8,
+        "colsample_bytree":   0.8,
+        "scale_pos_weight":   scale_pos_weight,
+        "eval_metric":        "aucpr",
+        # Behavioral features (amount_vs_7d_avg, z-scores) introduce a long
+        # validation-AUCPR plateau in early boosting rounds before the metric
+        # climbs to its true optimum (~round 230). Patience of 30 stops in that
+        # plateau at a crude 2–12-tree model; 120 lets training cross it.
+        "early_stopping_rounds": 120,
+        "random_state":       seed,
+        "n_jobs":             -1,
+        "tree_method":        "hist",
+    }
+
+
 # ── Training pipeline ─────────────────────────────────────────────────────────
 
 def run_training(parquet_path: str | None = None) -> tuple[str, str]:
@@ -110,23 +131,7 @@ def run_training(parquet_path: str | None = None) -> tuple[str, str]:
 
     # ── Step 5: XGBoost ───────────────────────────────────────────────────────
     logger.info("Training XGBoost…")
-    xgb_params: dict = {
-        "n_estimators":       500,
-        "max_depth":          6,
-        "learning_rate":      0.05,
-        "subsample":          0.8,
-        "colsample_bytree":   0.8,
-        "scale_pos_weight":   scale_pos_weight,
-        "eval_metric":        "aucpr",
-        # Behavioral features (amount_vs_7d_avg, z-scores) introduce a long
-        # validation-AUCPR plateau in early boosting rounds before the metric
-        # climbs to its true optimum (~round 230). Patience of 30 stops in that
-        # plateau at a crude 2–12-tree model; 120 lets training cross it.
-        "early_stopping_rounds": 120,
-        "random_state":       seed,
-        "n_jobs":             -1,
-        "tree_method":        "hist",
-    }
+    xgb_params = build_xgb_params(scale_pos_weight, seed)
     xgb_model = XGBClassifier(**xgb_params)
     xgb_model.fit(
         X_train_full, y_train,
