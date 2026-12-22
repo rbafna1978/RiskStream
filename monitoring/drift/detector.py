@@ -48,7 +48,7 @@ _TX_QUERY = text("""
         c.credit_limit::double precision
     FROM transactions t
     JOIN cards c ON t.card_id = c.card_id
-    WHERE t.timestamp >= :context_start
+    WHERE t.timestamp >= :context_start AND t.timestamp <= :window_end
     ORDER BY t.timestamp ASC, t.transaction_id ASC
 """)
 
@@ -100,7 +100,7 @@ def _compute_features_for_window(
 
     engine = get_engine()
     with engine.connect() as conn:
-        rows = conn.execute(_TX_QUERY, {"context_start": context_start}).fetchall()
+        rows = conn.execute(_TX_QUERY, {"context_start": context_start, "window_end": now}).fetchall()
 
     if not rows:
         logger.warning("No transactions found in the query window.")
