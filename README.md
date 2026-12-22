@@ -154,7 +154,7 @@ Reproduce with `python -m scripts.evaluate_model`, which reads the committed fea
 
 **Shadow deployment.** A second version can score the same traffic. Its results go to `shadow_predictions`, and `/admin/shadow/status` reports how often the two agree.
 
-**Drift detection.** PSI over all 23 inputs, using quantile buckets from the training data. A PSI of 0.2 or more on any feature starts a retrain. The retrain reads the existing feature file, so rebuild that first if you want the model to learn from newer transactions.
+**Drift detection.** PSI over all 23 inputs, using quantile buckets from the training data. Each run compares the last 24 hours with baseline rows from the same weekdays. Otherwise a single day never matches a baseline covering the whole week, and every night would start a retrain. A PSI of 0.2 or more on any feature starts a retrain. The retrain reads the existing feature file, so rebuild that first if you want the model to learn from newer transactions.
 
 ---
 

@@ -200,6 +200,25 @@ def _compute_features_for_window(
     return X, window_start, now
 
 
+def _matching_baseline_rows(baseline_weekdays: np.ndarray, window_weekdays: np.ndarray) -> np.ndarray:
+    """
+    Indices of baseline rows, resampled to the window's weekday mix.
+
+    A 24h window holds one or two weekdays and the baseline holds all seven. Compared
+    directly, the calendar features and the anomaly score built on them always drift.
+    """
+    weights = np.zeros(len(baseline_weekdays))
+    for day in np.unique(window_weekdays):
+        same_day = baseline_weekdays == day
+        if same_day.any():
+            weights[same_day] = (window_weekdays == day).sum() / same_day.sum()
+    if not weights.any():
+        logger.warning("Baseline has none of the window's weekdays, comparing with all of it.")
+        return np.arange(len(baseline_weekdays))
+    rng = np.random.default_rng(42)
+    return rng.choice(len(weights), size=len(weights), p=weights / weights.sum())
+
+
 def _write_results(
     run_id: str,
     feature_results: dict[str, dict],
@@ -306,9 +325,14 @@ def run_drift_detection(window_hours: int = 24) -> dict:
     feature_results: dict[str, dict] = {}
     buckets = 10
 
+    # Every baseline feature was sampled from the same rows, so one index fits them all.
+    matching = _matching_baseline_rows(
+        np.array(baseline["day_of_week"]["values"]), X[:, FEATURE_NAMES.index("day_of_week")]
+    )
+
     for name in monitored:
         col_idx = current_feature_names.index(name)  # X column for this feature
-        baseline_vals = np.array(baseline[name]["values"], dtype=float)
+        baseline_vals = np.array(baseline[name]["values"], dtype=float)[matching]
         current_vals = X[:, col_idx]
         is_binary = name in BINARY_FEATURES
 

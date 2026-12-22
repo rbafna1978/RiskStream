@@ -309,6 +309,42 @@ class TestDetectorSummaryStructure:
         assert result["retraining_triggered"] is False
         retrain.assert_not_called()
 
+    @pytest.mark.parametrize("amount_shift, expected", [(0.0, []), (3.0, ["amount_log"])])
+    def test_an_ordinary_saturday_is_not_drift_but_shifted_amounts_are(self, amount_shift, expected):
+        """A 24h window holds one or two weekdays. It must be compared with the same weekdays,
+        including for features that depend on the weekday, such as the anomaly score."""
+        from datetime import datetime, timezone
+
+        from features.feature_definitions import FEATURE_NAMES
+        from monitoring.drift.detector import run_drift_detection
+
+        rng = np.random.default_rng(0)
+
+        def rows(weekdays: np.ndarray) -> np.ndarray:
+            X = rng.normal(0, 1, (len(weekdays), len(FEATURE_NAMES)))
+            X[:, FEATURE_NAMES.index("day_of_week")] = weekdays
+            X[:, FEATURE_NAMES.index("is_weekend")] = weekdays >= 5
+            X[:, FEATURE_NAMES.index("tx_velocity_ratio")] += 5 * (weekdays >= 5)
+            return X
+
+        reference = rows(np.arange(14_000) % 7)
+        baseline = {name: {"values": reference[:, i]} for i, name in enumerate(FEATURE_NAMES)}
+        # The 02:00 job sees most of Friday and the first two hours of Saturday, or the reverse.
+        window = rows(np.where(np.arange(5_000) % 12 == 0, 4, 5))
+        window[:, FEATURE_NAMES.index("amount_log")] += amount_shift
+        now = datetime.now(tz=timezone.utc)
+
+        with (
+            patch("monitoring.drift.detector.load_baseline", return_value=baseline),
+            patch("monitoring.drift.detector._compute_features_for_window", return_value=(window, now, now)),
+            patch("monitoring.drift.detector._write_results"),
+            patch("monitoring.alerts.handler.trigger_retraining") as retrain,
+        ):
+            result = run_drift_detection()
+
+        assert result["drifted_features"] == expected
+        assert retrain.called is bool(expected)
+
     def test_insufficient_data_returns_error_key(self):
         from monitoring.drift.detector import run_drift_detection
 
