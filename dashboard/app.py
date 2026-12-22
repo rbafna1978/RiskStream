@@ -19,6 +19,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy import text
 
+from config.settings import settings
 from db.session import get_engine
 
 # ── Config ─────────────────────────────────────────────────────────────────
@@ -358,7 +359,7 @@ def page_overview() -> None:
         redis = health.get("redis", "unknown") if health else "unknown"
         st.metric("Redis", "🟢 Connected" if redis == "connected" else "🔴 " + redis,
                   help="The fast in-memory store that tracks each card's recent activity so "
-                       "scoring stays under ~50 milliseconds.")
+                       "scoring stays fast.")
     with col4:
         uptime = health.get("uptime_seconds", 0) if health else 0
         mins = int(uptime // 60)
@@ -379,7 +380,7 @@ def page_overview() -> None:
                    "current model until the new one is ready.")
     elif recent_drift and recent_drift > 0:
         st.warning(f"**Heads up:** the last drift check flagged {recent_drift} feature(s) that "
-                   "have shifted. The system will retrain if the shift is significant.")
+                   "have shifted. A PSI of 0.2 or more triggers a retrain.")
     else:
         st.success("**Everything is running normally.** The model is healthy and no significant "
                    "drift has been detected.")
@@ -408,7 +409,7 @@ def page_overview() -> None:
   │                                             ┌────────────────┐        │
   │  ┌──────────────┐    REST API calls         │    FastAPI     │        │
   │  │   Streamlit  │◀─────────────────────────▶│   /predict     │        │
-  │  │   Dashboard  │                           │   p99 < 50ms   │        │
+  │  │   Dashboard  │                           │  Redis + model │        │
   │  └──────────────┘                           └────────────────┘        │
   │                                                       │               │
   │  ┌──────────────┐                                     ▼               │
@@ -451,7 +452,7 @@ def page_live_scoring() -> None:
         st.subheader("Submit a transaction")
         col1, col2 = st.columns(2)
         with col1:
-            card_id = st.text_input("Card ID", value="CARD_0001")
+            card_id = st.text_input("Card ID", value="CARD_000001")
             merchant_id = st.text_input("Merchant ID", value="MER_0042")
             amount = st.number_input("Amount ($)", min_value=0.01, value=150.00, step=0.01)
         with col2:
@@ -571,9 +572,9 @@ def page_model_performance() -> None:
         pr_auc = metrics.get("pr_auc", 0)
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("PR-AUC", f"{pr_auc:.4f}",
-                  help="How well the model catches fraud. 1.0 is perfect, 0.5 is random "
-                       f"guessing. Our model scores {pr_auc:.2f} — it catches the large "
-                       "majority of fraud with very few false alarms.")
+                  help="How well the model ranks fraud above legitimate transactions. 1.0 is "
+                       "perfect; random guessing scores about 0.0017, the share of "
+                       "transactions that are fraud.")
         c2.metric("ROC-AUC", f"{metrics.get('roc_auc', 0):.4f}",
                   help="The model's overall ability to tell fraud apart from legitimate "
                        "transactions across all thresholds. Closer to 1.0 is better.")
@@ -661,7 +662,9 @@ def page_drift_monitor() -> None:
 
     col_btn, col_space = st.columns([1, 4])
     with col_btn:
-        if st.button("▶ Run Drift Detection Now", type="primary"):
+        if settings.public_demo:
+            st.caption("Manual runs are turned off on the public demo.")
+        elif st.button("▶ Run Drift Detection Now", type="primary"):
             with st.spinner("Running PSI drift detection…"):
                 result = _api_post("/admin/drift/run")
             if result:
@@ -676,7 +679,7 @@ def page_drift_monitor() -> None:
     summaries = _cached_drift_summary()
 
     if not summaries:
-        st.info("No drift detection runs yet. Click 'Run Drift Detection Now' above.")
+        st.info("No drift detection runs yet. The nightly check runs at 02:00.")
         return
 
     latest = summaries[0]
@@ -755,12 +758,13 @@ def page_retraining_history() -> None:
 
     st.markdown(
         "When the model detects that fraud patterns have changed significantly, it "
-        "automatically retrains itself on fresh data. This page shows that history."
+        "automatically retrains itself. This page shows that history."
     )
 
     with st.expander("What happens during retraining?"):
         st.markdown(
-            "- **Fresh data is gathered** — recent transactions become the new training set.\n"
+            "- **The feature file is reloaded** — it is the Parquet written by the last offline "
+            "pipeline run.\n"
             "- **The model relearns spending patterns** — it rebuilds its understanding of what "
             "normal looks like for each card.\n"
             "- **The new model is graded** — we measure how well it catches fraud (PR-AUC) before "
@@ -772,7 +776,9 @@ def page_retraining_history() -> None:
 
     col_btn, col_space = st.columns([1, 4])
     with col_btn:
-        if st.button("🔄 Trigger Retraining Now", type="secondary"):
+        if settings.public_demo:
+            st.caption("Manual retraining is turned off on the public demo.")
+        elif st.button("🔄 Trigger Retraining Now", type="secondary"):
             confirm = st.session_state.get("confirm_retrain", False)
             if not confirm:
                 st.session_state.confirm_retrain = True
@@ -806,7 +812,7 @@ def page_retraining_history() -> None:
     for r in rows:
         prev = r.get("previous_pr_auc")
         new = r.get("new_pr_auc")
-        delta = f"+{(new - prev):.4f}" if (new and prev) else "—"
+        delta = f"{new - prev:+.4f}" if (new and prev) else "—"
         display.append({
             "Triggered": str(r.get("triggered_at", ""))[:19],
             "Status": _plain_status(r.get("status", "")),
@@ -831,9 +837,9 @@ def page_retraining_history() -> None:
             line=dict(color="steelblue"),
         ))
         fig.add_hline(y=0.95, line_dash="dash", line_color="green",
-                      annotation_text="0.95 — Excellent", annotation_position="top left")
+                      annotation_text="0.95", annotation_position="top left")
         fig.add_hline(y=0.80, line_dash="dash", line_color="orange",
-                      annotation_text="0.80 — Acceptable", annotation_position="bottom left")
+                      annotation_text="0.80", annotation_position="bottom left")
         fig.update_layout(
             xaxis_title="Model Version",
             yaxis_title="PR-AUC (higher = catches more fraud)",
