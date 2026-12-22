@@ -1,0 +1,46 @@
+{
+  "step_seconds": 8,
+  "url": "http://api:8000",
+  "rows": [
+    {
+      "target_rps": 600,
+      "achieved_rps": 600.125,
+      "requests": 4801,
+      "failed": 0,
+      "p50_ms": 0.72525,
+      "p95_ms": 2.074667,
+      "p99_ms": 32.311708,
+      "max_ms": 53.583875
+    },
+    {
+      "target_rps": 700,
+      "achieved_rps": 700.125,
+      "requests": 5601,
+      "failed": 0,
+      "p50_ms": 0.704167,
+      "p95_ms": 0.998291,
+      "p99_ms": 17.161583,
+      "max_ms": 47.3545
+    },
+    {
+      "target_rps": 800,
+      "achieved_rps": 800.125,
+      "requests": 6401,
+      "failed": 0,
+      "p50_ms": 0.73375,
+      "p95_ms": 1.719209,
+      "p99_ms": 24.668209,
+      "max_ms": 51.393333
+    },
+    {
+      "target_rps": 900,
+      "achieved_rps": 900.125,
+      "requests": 7201,
+      "failed": 0,
+      "p50_ms": 0.786958,
+      "p95_ms": 6.560708,
+      "p99_ms": 35.868834,
+      "max_ms": 56.942625
+    }
+  ]
+}

@@ -16,16 +16,33 @@ Every number here came from the command next to it. Raw load-test output is in [
 
 | Requests/s | p50 ms | p95 ms | p99 ms | p99, all runs |
 |---:|---:|---:|---:|---|
-| 50 | 3.25 | 4.42 | 5.37 | 5.11 to 6.17 |
-| 200 | 1.65 | 2.56 | 3.97 | 3.57 to 8.99 |
-| 500 | 0.76 | 0.97 | 10.09 | 6.96 to 10.93 |
-| **1,000** | 0.95 | 8.66 | **35.11** | 34.85 to 36.70 |
-| 1,100 | 1.51 | 29.05 | 50.97 | 46.82 to 58.13 |
-| 1,200 | 61.57 | 251.71 | 295.60 | 171.24 to 513.00 |
+| 50 | 4.65 | 6.09 | 7.13 | 6.66 to 7.35 |
+| 100 | 2.96 | 4.85 | 6.29 | 5.96 to 45.78 |
+| 200 | 1.56 | 2.23 | 3.37 | 2.31 to 28.29 |
+| 225 | 1.42 | 1.96 | 3.08 | 2.67 to 11.58 |
+| 250 | 1.27 | 1.76 | 5.15 | 2.40 to 6.42 |
+| 500 | 0.80 | 1.07 | 12.25 | 9.27 to 16.52 |
+| **600** | 0.71 | 2.07 | **32.31** | 15.79 to 37.17 |
+| 700 | 0.71 | 1.04 | 17.53 | 17.16 to 139.93 |
+| 800 | 0.73 | 2.41 | 54.77 | 24.67 to 118.05 |
+| 900 | 0.80 | 6.56 | 35.87 | 29.29 to 55.90 |
+| 1,000 | 1.22 | 19.76 | 47.48 | 45.49 to 53.69 |
+| 1,100 | 1.52 | 42.68 | 67.08 | 55.21 to 129.16 |
+| 1,200 | 26.48 | 76.69 | 95.26 | 94.44 to 1010.64 |
 
-**1,000 requests/s is the highest rate where p99 stayed under 50 ms in every run.** No request failed at any rate in the table.
+**600 requests/s is the highest rate where that rate and every lower one kept p99 under 50 ms in all three runs.** Above that, some runs stay under and some spike. No request failed at any rate. Source: `loadtest/results/pit_low_*.json`, `pit_mid_*.json` and `pit_*.json`.
 
-Before optimisation the limit was 225 requests/s:
+An earlier version of this page said 1,000. Those runs (`local_final_*.json`) were real but did not repeat. To check that the current model and merchant-rate code were not the cause, the old and new versions ran alternately on the same machine, three runs each (`compare_*.json`). Median p99, with the range:
+
+| Requests/s | p99 ms, old code and v21 | p99 ms, new code and v24 |
+|---:|---|---|
+| 50 | 6.47 (6.44 to 6.59) | 6.32 (6.09 to 6.60) |
+| 1,000 | 43.78 (34.82 to 266.30) | 47.94 (32.85 to 207.28) |
+| 1,100 | 79.75 (68.01 to 116.97) | 50.58 (49.39 to 137.52) |
+
+The spread between runs is larger than any difference between versions.
+
+Before optimisation, 225 requests/s was the limit. This comparison comes from one earlier session with model v21 (`local_before_*.json` and `local_final_low_*.json`):
 
 | Requests/s | p50 ms before | p50 ms after | p99 ms before | p99 ms after |
 |---:|---:|---:|---:|---:|
@@ -48,17 +65,21 @@ loadtest/run.sh mine 50,200,500,1000,1100 8                # writes loadtest/res
 
 ### Model
 
-`python -m scripts.evaluate_model` trains on the committed feature file (500,000 rows, 859 fraud) and tests on 100,000 rows with 172 fraud cases.
+**Test PR-AUC: 0.9293** (model v24), on 100,000 transactions that training never read. Guessing at random would score about 0.0019.
 
-| Evaluation | PR-AUC | 95% bootstrap interval | ROC-AUC |
-|---|---:|---|---:|
-| As shipped (model v21) | 0.9373 | 0.9020 to 0.9638 | 0.9995 |
-| Held-out test set | 0.9287 | 0.8926 to 0.9560 | 0.9979 |
-| Held-out, without the merchant fraud rate | 0.9271 | 0.8878 to 0.9578 | 0.9996 |
+Rows are split by time. The oldest 320,000 train the model. The next 80,000 decide when to stop boosting, fit the calibration and set the decision threshold. The newest 100,000 are only scored.
 
-Quote 0.9287 if you want one number. The training script uses its test split to decide when to stop boosting, so 0.9373 is slightly optimistic. Guessing at random would score about 0.0017.
+| Evaluation | PR-AUC | 95% bootstrap interval | ROC-AUC | Test fraud |
+|---|---:|---|---:|---:|
+| **Shipped (model v24)** | 0.9293 | 0.8972 to 0.9558 | 0.9997 | 191 |
+| Without the merchant fraud rate | 0.9345 | 0.9036 to 0.9602 | 0.9997 | 191 |
+| Random split, for comparison only | 0.9267 | 0.8924 to 0.9532 | 0.9996 | 163 |
 
-These figures are from an ARM Mac. The same training on an x86 GitHub runner gives a shipped PR-AUC of 0.9366. A fresh clone generates its own data ending today, so its model will also score a little differently.
+At the threshold chosen on validation (0.84), test precision is 0.8624 and recall is 0.8534.
+
+The merchant fraud rate does not help on this data. Leaving it out scores slightly higher, though the intervals overlap almost completely. There are 859 fraud cases across 500 merchants, so there is little history to learn from.
+
+Reproduce with `python -m scripts.evaluate_model`, which reads the committed feature file and writes [`evaluation.json`](models/training/evaluation.json). These figures are from an ARM Mac. A fresh clone generates its own data ending today, so its model will score a little differently.
 
 ---
 
@@ -80,7 +101,7 @@ These figures are from an ARM Mac. The same training on an x86 GitHub runner giv
 │                             │            │   XGBoost (23 inputs)     │  │
 │                             │            │   + Isolation Forest      │  │
 │                             │            │   + Platt calibration     │  │
-│                             │            │   PR-AUC = 0.9373 (v21)   │  │
+│                             │            │   PR-AUC = 0.9293 (v24)   │  │
 │                             │            │   Registered in MLflow    │  │
 │                             │            └──────────────────────────┘  │
 │                             │                                           │
@@ -117,7 +138,9 @@ These figures are from an ARM Mac. The same training on an x86 GitHub runner giv
 
 ## How it works
 
-**Point-in-time features.** The offline pipeline computes each rolling aggregate from transactions strictly before the one being scored. The online pipeline does the same from Redis sorted sets, and a test checks that both agree within 1e-6. One feature is an exception: `merchant_fraud_rate_historical` is computed once over the whole dataset, so it leaks some label information into evaluation. The table above shows the score without it.
+**Point-in-time features.** The offline pipeline computes each rolling aggregate from transactions strictly before the one being scored. The online pipeline does the same from Redis sorted sets, and a test checks that both agree within 1e-6.
+
+**Merchant fraud rate without leakage.** A fraud label is not known when the transaction happens. The data has no confirmation time, so a label counts only once it is 7 days old (`LABEL_DELAY_SECS`, an assumption). Both pipelines use the same class, [`merchant_history.py`](features/merchant_history.py). [`test_merchant_history.py`](tests/test_merchant_history.py) flips every label after day 20 and fails if any earlier feature changes. It also checks that the API's rate equals the training rate for every transaction.
 
 **One feature list.** Names, order and formulas live in `features/feature_definitions.py`, which training and serving both import. There are 22 engineered features. The Isolation Forest score is the 23rd input.
 
@@ -125,7 +148,7 @@ These figures are from an ARM Mac. The same training on an x86 GitHub runner giv
 
 **Rules on top of the model.** `api/routers/predict.py` raises the score for spending far above the card's average, 15 or more transactions in an hour, or an amount over the credit limit. It also caps the score for cards with little history. The PR-AUC figures measure the model alone, without these rules.
 
-**Hot path.** Scoring reads Redis and memory. Merchant fraud rates are loaded at startup, and Postgres writes happen in the background. If Postgres is down, up to 10,000 rows wait in memory and later ones are dropped and counted.
+**Hot path.** Scoring reads Redis and memory. Merchant label history is loaded at startup and refreshed daily, and Postgres writes happen in the background. If Postgres is down, up to 10,000 rows wait in memory and later ones are dropped and counted.
 
 **Model reload.** `POST /admin/reload` loads the newest registered version on a background thread, then swaps it in between requests.
 

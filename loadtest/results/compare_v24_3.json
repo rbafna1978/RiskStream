@@ -1,0 +1,36 @@
+{
+  "step_seconds": 8,
+  "url": "http://ab_new:8000",
+  "rows": [
+    {
+      "target_rps": 50,
+      "achieved_rps": 50.125,
+      "requests": 401,
+      "failed": 0,
+      "p50_ms": 4.243958,
+      "p95_ms": 5.744125,
+      "p99_ms": 6.602834,
+      "max_ms": 7.667417
+    },
+    {
+      "target_rps": 1000,
+      "achieved_rps": 1000.125,
+      "requests": 8001,
+      "failed": 0,
+      "p50_ms": 1.277125,
+      "p95_ms": 134.807125,
+      "p99_ms": 207.275333,
+      "max_ms": 330.809417
+    },
+    {
+      "target_rps": 1100,
+      "achieved_rps": 1100.125,
+      "requests": 8801,
+      "failed": 0,
+      "p50_ms": 1.421833,
+      "p95_ms": 59.602,
+      "p99_ms": 137.524958,
+      "max_ms": 211.439958
+    }
+  ]
+}

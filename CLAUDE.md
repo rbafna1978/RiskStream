@@ -92,16 +92,17 @@ RiskStream/
   idempotent batch insertion, full test suite passing.
 - **Phase 2 ✅** — Offline feature pipeline (point-in-time correct, 500k rows → Parquet in
   ~1s), online Redis pipeline (sorted-set rolling aggregates, pipelined commands, 8-day TTL),
-  shared feature registry preventing training/serving skew, merchant fraud rate lookup table,
+  shared feature registry preventing training/serving skew, point-in-time merchant fraud rate (7-day label delay),
   feature parity verified (offline == online within 1e-6), latency benchmark passing (< 5ms).
 - **Phase 3 ✅** — XGBoost + Isolation Forest trained, Platt calibrated,
-  PR-AUC=0.9588 at the time (v1, 14 features). Current: v21, PR-AUC=0.9373 on the
-  shipped split and 0.9287 held out, 22 engineered features + anomaly score,
+  PR-AUC=0.9588 at the time (v1, 14 features). Current: v24, PR-AUC=0.9293 on the newest
+  20% of rows (never read by training; time split, tuning on a separate validation split),
+  22 engineered features + anomaly score,
   14/14 tests passing.
 - **Phase 4 ✅** — FastAPI inference endpoint (POST /predict, p99 < 50ms target),
   shadow deployment (enable/disable/status via /admin, results in shadow_predictions table),
-  latency middleware (rolling deque, /metrics Prometheus text), merchant fraud rate
-  in-memory cache (zero Postgres reads on hot path), isolation forest logged to MLflow
+  latency middleware (rolling deque, /metrics Prometheus text), merchant label
+  history in memory (zero Postgres reads on hot path), isolation forest logged to MLflow
   alongside calibrated model so serving can compute anomaly_score at inference time,
   33/33 tests passing.
 - **Phase 5 ✅** — PSI drift detection engine (14 features, quantile bucketing, epsilon-safe),
@@ -118,7 +119,7 @@ RiskStream/
   /admin/retrain manual trigger endpoint, Dockerfile.init + Dockerfile.dashboard,
   complete README rewrite. 
 - **Production readiness (Dec 2026)** — tests isolated from the app database (`scripts/test.sh`),
-  k6 load test (`loadtest/`), hot path optimised (p99 < 50ms up to 1,000 rps on an M5, was 225),
+  k6 load test (`loadtest/`), hot path optimised (p99 < 50ms in every run up to 600 rps on an M5, was 225),
   Redis backfill at init, rate limit + admin token, GitHub Actions CI, AWS scripts (`deploy/`).
   Numbers and how to reproduce them are in README.md.
 
