@@ -199,8 +199,6 @@ scripts/test.sh
 
 The suite runs in three parallel parts, each with its own Postgres database and Redis database, so it never touches the application's data. [CI](.github/workflows/ci.yml) runs it on every push and fails if any test is skipped. CI also starts the full stack from scratch and load-tests it at 50 requests/s (p99 was 3.36 ms on the [first run](https://github.com/rbafna1978/RiskStream/actions/runs/50932204422)).
 
-**Deploying:** see [deploy/README.md](deploy/README.md).
-
 ---
 
 ## Services
@@ -254,12 +252,10 @@ RiskStream/
 │   └── scheduler/jobs.py        # APScheduler nightly job definition
 ├── scripts/                     # init_system, evaluate_model, refresh_demo, test.sh
 ├── loadtest/                    # k6 script, runner, raw results
-├── deploy/                      # Caddyfile, server start script, AWS up/down
 ├── tests/                       # pytest suite
 ├── Dockerfile.api
 ├── Dockerfile.dashboard
 ├── Dockerfile.init
-├── docker-compose.prod.yml      # Overrides for the public server
 └── docker-compose.yml
 ```
 
@@ -292,6 +288,6 @@ RiskStream/
 | Drift detection | PSI (Population Stability Index) |
 | Scheduling | APScheduler 3.x (AsyncIOScheduler) |
 | Dashboard | Streamlit + Plotly |
-| Containerization | Docker Compose, Caddy (public deployment) |
+| Containerization | Docker Compose |
 | Testing | pytest, fakeredis, k6 |
 | Data generation | Faker, NumPy (calibrated fraud distributions) |

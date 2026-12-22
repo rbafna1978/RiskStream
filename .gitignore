@@ -18,4 +18,3 @@ build/
 # Load test input, exported from Postgres
 loadtest/payloads.json
 .DS_Store
-deploy/seed/

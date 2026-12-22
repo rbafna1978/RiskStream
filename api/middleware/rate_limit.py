@@ -30,7 +30,7 @@ async def limit_predictions(request: Request) -> None:
     """Refuse a client over its per-minute budget. A limit of 0 turns this off.
 
     request.client is the socket peer. Behind the production proxy uvicorn rewrites it
-    from the X-Forwarded-For that Caddy sets, never from one the caller sent.
+    from the X-Forwarded-For that a trusted proxy sets, never from one the caller sent.
     """
     limit = settings.rate_limit_per_minute
     if not limit:

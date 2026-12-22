@@ -120,7 +120,7 @@ RiskStream/
   complete README rewrite. 
 - **Production readiness (Dec 2026)** — tests isolated from the app database (`scripts/test.sh`),
   k6 load test (`loadtest/`), hot path optimised (p99 < 50ms in every run up to 600 rps on an M5, was 225),
-  Redis backfill at init, rate limit + admin token, GitHub Actions CI, AWS scripts (`deploy/`).
+  Redis backfill at init, rate limit + admin token, GitHub Actions CI.
   Numbers and how to reproduce them are in README.md.
 
 ## Known Decisions + Reasons (Do Not Revisit These)
