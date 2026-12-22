@@ -43,6 +43,7 @@ services:
       --default-artifact-root mlflow-artifacts:/
       --serve-artifacts
       --allowed-hosts mlflow:5000
+    mem_limit: 640m
     restart: unless-stopped
 
   init:
@@ -64,6 +65,7 @@ services:
   dashboard:
     ports: !reset []
     environment: *app-env
+    command: streamlit run dashboard/app.py --server.port 8501 --server.address 0.0.0.0 --client.toolbarMode viewer
     mem_limit: 512m
     restart: unless-stopped
 

@@ -264,6 +264,41 @@ class TestDetectorSummaryStructure:
         assert isinstance(result["drifted_features"], list)
         assert isinstance(result["max_psi"], float)
 
+    def test_public_demo_reports_drift_but_never_retrains(self, monkeypatch):
+        from config.settings import settings
+        from monitoring.drift.detector import run_drift_detection
+
+        monkeypatch.setattr(settings, "public_demo", True)
+
+        fake_baseline = self._fake_baseline()
+        fake_rows = self._fake_rows()
+
+        mock_result = MagicMock()
+        mock_result.fetchall.return_value = fake_rows
+
+        mock_conn = MagicMock()
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+        mock_conn.execute.return_value = mock_result
+
+        mock_engine = MagicMock()
+        mock_engine.connect.return_value = mock_conn
+        mock_engine.begin.return_value = mock_conn
+
+        with (
+            patch("monitoring.drift.detector.load_baseline", return_value=fake_baseline),
+            patch("monitoring.drift.detector.get_engine", return_value=mock_engine),
+            patch("monitoring.drift.detector._load_merchant_fraud_rates", return_value={}),
+            patch("monitoring.drift.detector._write_results"),
+            # Unpatched, this trains and registers a real model on every test run.
+            patch("monitoring.alerts.handler.trigger_retraining") as retrain,
+        ):
+            result = run_drift_detection(window_hours=1)
+
+        assert result["drifted_features"]
+        assert result["retraining_triggered"] is False
+        retrain.assert_not_called()
+
     def test_insufficient_data_returns_error_key(self):
         from monitoring.drift.detector import run_drift_detection
 

@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     # Public deployment. The defaults suit local use; docker-compose.prod.yml sets all three.
     rate_limit_per_minute: int = 0  # per client on /predict, 0 = off
     admin_token: str = ""  # required in X-Admin-Token on /admin/* when set
-    public_demo: bool = False  # hides the dashboard's admin buttons
+    public_demo: bool = False  # no admin buttons, and drift never starts a retrain
 
 
 settings = Settings()

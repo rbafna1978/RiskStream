@@ -345,7 +345,8 @@ def run_drift_detection(window_hours: int = 24) -> dict:
     max_psi = max(r["psi"] for r in feature_results.values()) if feature_results else 0.0
     max_psi_feature = max(feature_results, key=lambda n: feature_results[n]["psi"]) if feature_results else ""
 
-    retraining_triggered = len(drifted_features) > 0
+    # The public demo server is too small to train on, so it only reports drift.
+    retraining_triggered = len(drifted_features) > 0 and not settings.public_demo
 
     # Persist results
     try:

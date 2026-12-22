@@ -339,7 +339,7 @@ def page_overview() -> None:
         "### What is RiskStream?\n"
         "RiskStream watches credit-card transactions as they happen and gives each one a "
         "**fraud risk score**. It learns each card's normal spending habits, so it can spot a "
-        "charge that doesn't fit — like a $500 purchase on a card that usually buys $4 coffees. "
+        "charge that doesn't fit — like a \\$500 purchase on a card that usually buys \\$4 coffees. "
         "When fraud patterns shift over time, it notices and retrains itself automatically."
     )
 

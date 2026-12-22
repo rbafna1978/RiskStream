@@ -42,6 +42,9 @@ services:
       --default-artifact-root mlflow-artifacts:/
       --serve-artifacts
       --allowed-hosts mlflow:5000,mlflow,localhost,127.0.0.1,localhost:5001,127.0.0.1:5001,localhost:5000,127.0.0.1:5000
+    environment:
+      # Seven idle worker processes (about 1 GB) for GenAI evaluation jobs we never run.
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
     ports:
       - "5001:5000"
     volumes:
