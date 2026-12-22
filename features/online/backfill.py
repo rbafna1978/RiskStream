@@ -12,7 +12,6 @@ import logging
 from sqlalchemy import text
 
 from db.session import get_engine
-from features.feature_definitions import WINDOW_7D_SECS
 from features.online.pipeline import OnlinePipeline, _card_key, _merchant_key, _to_epoch
 
 logger = logging.getLogger(__name__)
@@ -26,11 +25,11 @@ _RECENT = text("""
 _BATCH = 5_000
 
 
-def backfill_redis(pipeline: OnlinePipeline | None = None) -> int:
-    """Load the most recent 7-day window into Redis. Returns transactions loaded."""
+def backfill_redis(pipeline: OnlinePipeline | None = None, days: int = 7) -> int:
+    """Load the most recent days of transactions into Redis. Returns the row count."""
     online = pipeline or OnlinePipeline()
     with get_engine().connect() as conn:
-        rows = conn.execute(_RECENT, {"window": WINDOW_7D_SECS}).fetchall()
+        rows = conn.execute(_RECENT, {"window": days * 86_400}).fetchall()
 
     for start in range(0, len(rows), _BATCH):
         with online._redis.pipeline(transaction=False) as pipe:
