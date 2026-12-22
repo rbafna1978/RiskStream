@@ -81,13 +81,6 @@ def _ingest_transactions() -> None:
     logger.info("Ingestion complete.")
 
 
-def _compute_merchant_stats() -> None:
-    logger.info("Computing merchant fraud rate statistics…")
-    from features.offline.compute_merchant_stats import compute_merchant_stats
-    n = compute_merchant_stats()
-    logger.info("Merchant stats computed for %d merchants.", n)
-
-
 def _backfill_redis() -> None:
     logger.info("Backfilling Redis with the last 7 days of transactions…")
     from features.online.backfill import backfill_redis
@@ -163,10 +156,7 @@ def main() -> None:
         logger.info("Found %d transactions, need %d.", tx_count, _TARGET_TX_COUNT)
         _ingest_transactions()
 
-    # ── Step 4: Merchant stats (always — fast upsert) ────────────
-    _compute_merchant_stats()
-
-    # ── Step 4b: Online store (always — idempotent) ──────────────
+    # ── Step 4: Online store (always — idempotent) ──────────────
     _backfill_redis()
 
     # ── Step 5: Offline feature pipeline (always — fast) ─────────

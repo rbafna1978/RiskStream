@@ -3,7 +3,7 @@ RiskStream FastAPI application.
 
 Startup sequence:
   1. Load primary model + isolation forest from MLflow (cached after first load)
-  2. Populate merchant fraud rate cache from Postgres (single read at startup)
+  2. Load merchant label history from Postgres (at startup, then daily)
   3. Warm up Redis connection
   4. Mount predict and admin routers
 """
@@ -18,7 +18,6 @@ from typing import AsyncGenerator
 
 from fastapi import FastAPI
 from fastapi.responses import PlainTextResponse
-from sqlalchemy import text
 
 from api.middleware.latency import (
     LatencyMiddleware,
@@ -30,6 +29,7 @@ from api.middleware.rate_limit import FixedWindowLimiter
 from api.prediction_log import PredictionLog
 from api.routers import admin, predict
 from config.settings import settings
+from features.merchant_history import MerchantFraudHistory, load_merchant_history
 from features.online.pipeline import OnlinePipeline
 from models.serving.loader import load_isolation_forest, load_model
 from monitoring.scheduler.jobs import create_scheduler
@@ -53,9 +53,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Resolving primary model version…")
     primary_version = _resolve_primary_version()
 
-    logger.info("Loading merchant fraud rate cache from Postgres…")
-    merchant_cache, global_fraud_rate = _load_merchant_cache()
-    logger.info("Merchant cache loaded: %d merchants", len(merchant_cache))
+    logger.info("Loading merchant label history from Postgres…")
+    merchant_history = _load_merchant_history()
+    logger.info("Merchant history loaded: %d merchants", len(merchant_history))
 
     logger.info("Warming up Redis connection…")
     online_pipeline = OnlinePipeline()
@@ -67,14 +67,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.shadow_model = None
     app.state.shadow_version = None
     app.state.shadow_enabled = False
-    app.state.merchant_cache = merchant_cache
-    app.state.global_fraud_rate = global_fraud_rate
+    app.state.merchant_history = merchant_history
     app.state.online_pipeline = online_pipeline
     app.state.prediction_log = PredictionLog()
     app.state.limiter = FixedWindowLimiter()
     log_task = asyncio.create_task(app.state.prediction_log.run())
 
     scheduler = create_scheduler()
+    scheduler.add_job(_refresh_merchant_history, "interval", hours=24, args=[app])
     scheduler.start()
     logger.info("APScheduler started — drift detection scheduled nightly at 02:00")
 
@@ -100,23 +100,20 @@ def _resolve_primary_version() -> str:
     return str(sorted(versions, key=lambda v: int(v.version))[-1].version)
 
 
-def _load_merchant_cache(
-    database_url: str | None = None,
-) -> tuple[dict[str, float], float]:
+def _load_merchant_history() -> MerchantFraudHistory:
     try:
-        from db.session import get_engine
-
-        engine = get_engine(database_url)
-        with engine.connect() as conn:
-            rows = conn.execute(
-                text("SELECT merchant_id, fraud_rate FROM merchant_features")
-            ).fetchall()
-        cache = {row[0]: float(row[1]) for row in rows}
-        global_rate = sum(cache.values()) / len(cache) if cache else 0.00172
-        return cache, global_rate
+        return load_merchant_history()
     except Exception as exc:
-        logger.warning("Failed to load merchant cache (%s) — using empty cache", exc)
-        return {}, 0.00172
+        logger.warning("Failed to load merchant history (%s), starting without it", exc)
+        return MerchantFraudHistory()
+
+
+async def _refresh_merchant_history(app: FastAPI) -> None:
+    """Daily. Labels take LABEL_DELAY_SECS to count, so a day-old copy is still exact."""
+    try:
+        app.state.merchant_history = await asyncio.to_thread(load_merchant_history)
+    except Exception:
+        logger.exception("Merchant history refresh failed, keeping the current copy")
 
 
 app = FastAPI(title="RiskStream Fraud Detection API", version="0.4.0", lifespan=lifespan)

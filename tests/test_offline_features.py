@@ -54,7 +54,7 @@ def loaded_transactions(db_engine):
     """50k transactions over 9 days: same per-card density as 500k over 90 days."""
     from ingestion.loader import run_ingestion
 
-    truncate = text("TRUNCATE TABLE transactions, cards, merchant_features CASCADE")
+    truncate = text("TRUNCATE TABLE transactions, cards CASCADE")
     with db_engine.begin() as conn:
         conn.execute(truncate)
     run_ingestion(
@@ -70,14 +70,7 @@ def loaded_transactions(db_engine):
 
 
 @pytest.fixture(scope="module")
-def ensure_merchant_stats(loaded_transactions):
-    """Ensure merchant_features is populated before pipeline runs."""
-    from features.offline.compute_merchant_stats import compute_merchant_stats
-    compute_merchant_stats(TEST_DB_URL)
-
-
-@pytest.fixture(scope="module")
-def parquet_path(db_engine, ensure_merchant_stats, tmp_path_factory):
+def parquet_path(loaded_transactions, tmp_path_factory):
     from features.offline.pipeline import run_offline_pipeline
     out_dir = str(tmp_path_factory.mktemp("features"))
     path = run_offline_pipeline(database_url=TEST_DB_URL, output_dir=out_dir)
@@ -228,24 +221,6 @@ def test_point_in_time_correctness(parquet_path, db_engine):
         assert abs(expected["tx_amount_sum_1h"] - sum_1h[i]) < 1e-4, (
             f"Row {i}: tx_amount_sum_1h expected {expected['tx_amount_sum_1h']}, got {sum_1h[i]}"
         )
-
-
-# ── Merchant stats ────────────────────────────────────────────────────────────
-
-
-def test_compute_merchant_stats_populates_table(db_engine, ensure_merchant_stats):
-    with db_engine.connect() as conn:
-        count = conn.execute(text("SELECT COUNT(*) FROM merchant_features")).scalar()
-    assert count > 0, "merchant_features table is empty after compute_merchant_stats"
-
-
-def test_merchant_fraud_rates_in_valid_range(db_engine, ensure_merchant_stats):
-    with db_engine.connect() as conn:
-        rows = conn.execute(
-            text("SELECT fraud_rate FROM merchant_features")
-        ).fetchall()
-    for (rate,) in rows:
-        assert 0.0 <= float(rate) <= 1.0, f"Invalid fraud_rate: {rate}"
 
 
 # ── Feature parity: offline vs online ────────────────────────────────────────

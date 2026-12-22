@@ -57,10 +57,8 @@ async def predict(request: Request, body: TransactionRequest) -> PredictionRespo
     # ── 3. Merchant rolling features from Redis ────────────────────────────────
     merchant_feats = state.online_pipeline.get_merchant_features(body.merchant_id, ts)
 
-    # ── 4. Merchant historical fraud rate from in-memory cache ────────────────
-    merchant_fraud_rate = state.merchant_cache.get(
-        body.merchant_id, state.global_fraud_rate
-    )
+    # ── 4. Merchant fraud rate from labels known at transaction time (in memory) ─
+    merchant_fraud_rate = state.merchant_history.rate(body.merchant_id, ts.timestamp())
 
     # ── 5. Behavioral deviation + velocity + round-amount features ───────────
     deviation = compute_behavioral_deviation_features(

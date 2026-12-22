@@ -22,7 +22,11 @@ AMOUNT_7D_Z_SCORE_CAP: float = 10.0
 # Default used when a card has no prior transactions
 DEFAULT_TIME_SINCE_LAST_TX: float = 86_400.0
 
-# Default merchant fraud rate when merchant is not in the lookup table
+# How long after a transaction we assume its fraud label is known. The data has no
+# label time, and fraud is usually confirmed by a cardholder dispute days later.
+LABEL_DELAY_SECS: float = 7 * 86_400.0
+
+# Rate for a merchant with no labelled transactions yet
 DEFAULT_MERCHANT_FRAUD_RATE: float = 0.0
 
 
@@ -53,7 +57,7 @@ FEATURE_REGISTRY: list[FeatureSpec] = [
     FeatureSpec("tx_amount_avg_7d",      "mean of card tx amounts in last 7 d; 0.0 if none", "float64", "card_rolling"),
     FeatureSpec("tx_amount_std_7d",      "population std of card tx amounts in last 7 d; 0.0 if <=1 tx", "float64", "card_rolling"),
     # ── Merchant features ──
-    FeatureSpec("merchant_fraud_rate_historical", "historical fraud rate (offline only)",   "float64", "merchant_historical"),
+    FeatureSpec("merchant_fraud_rate_historical", "share of merchant txs known to be fraud at tx time", "float64", "merchant_historical"),
     FeatureSpec("merchant_tx_count_24h", "merchant tx count in the last 24 h",              "int64",   "merchant_rolling"),
     # ── Behavioral deviation features ──
     FeatureSpec("amount_vs_avg_ratio",   "amount / 24h avg; 1.0 when no prior history",     "float64", "card_rolling"),

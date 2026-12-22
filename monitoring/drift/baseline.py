@@ -43,8 +43,11 @@ def build_baseline(
     """
     logger.info("Loading training features from %s", parquet_path)
     table = pq.read_table(parquet_path)
+    # Newest 20% of rows. Merchant fraud rates start at 0 and take weeks to settle,
+    # so a baseline over all rows would report that settling as drift.
+    table = table.slice(int(len(table) * 0.8))
     n = len(table)
-    logger.info("Loaded %d training rows.", n)
+    logger.info("Using the newest %d rows.", n)
 
     feature_names: list[str] = list(FEATURE_NAMES)
 

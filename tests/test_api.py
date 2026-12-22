@@ -15,12 +15,13 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from api.main import app, _load_merchant_cache
+from api.main import app, _load_merchant_history
 from api.middleware import latency as lat_module
 from api.routers.predict import FEATURE_ORDER, _risk_level
 from api.schemas.request import TransactionRequest
 from api.schemas.response import PredictionResponse
-from features.feature_definitions import FEATURE_NAMES
+from features.feature_definitions import FEATURE_NAMES, LABEL_DELAY_SECS
+from features.merchant_history import MerchantFraudHistory
 from models.serving.loader import get_feature_names
 
 
@@ -80,7 +81,7 @@ def client():
     with (
         patch("api.main.load_model", return_value=mock_model),
         patch("api.main.load_isolation_forest", return_value=mock_iso),
-        patch("api.main._load_merchant_cache", return_value=({"MER_0001": 0.002}, 0.00172)),
+        patch("api.main._load_merchant_history", return_value=MerchantFraudHistory()),
         patch("api.main._resolve_primary_version", return_value="1"),
         patch("api.main.OnlinePipeline", return_value=mock_pipeline),
     ):
@@ -212,21 +213,26 @@ def test_predict_updates_redis_aggregates(client, valid_payload):
     pipeline.update_merchant_aggregates.assert_called_once()
 
 
-def test_predict_uses_merchant_cache(client, valid_payload):
-    """Merchant fraud rate must come from cache, not Postgres."""
-    with patch("api.routers.predict._write_shadow_prediction") as mock_pg:
-        client.post("/predict", json=valid_payload)
-        # Postgres shadow write not called (shadow disabled)
-        mock_pg.assert_not_called()
-    # The pipeline mock was called — merchant cache look-up happens inside predict
-    # (no DB call). Just verifying the request succeeded end-to-end.
-    assert True
+def _served_merchant_rate(client, payload: dict) -> float:
+    assert client.post("/predict", json=payload).status_code == 200
+    X = app.state.iso_forest.decision_function.call_args[0][0]
+    return float(X[0][FEATURE_NAMES.index("merchant_fraud_rate_historical")])
 
 
-def test_predict_unknown_merchant_uses_global_rate(client, valid_payload):
-    payload = dict(valid_payload, merchant_id="UNKNOWN_MERCHANT")
-    resp = client.post("/predict", json=payload)
-    assert resp.status_code == 200  # should not crash, uses global_fraud_rate fallback
+def test_predict_ignores_merchant_labels_that_had_not_arrived(client, valid_payload):
+    now = datetime(2024, 1, 15, 14, 30, tzinfo=timezone.utc).timestamp()  # payload timestamp
+    history = MerchantFraudHistory()
+    history.add("MER_0001", now - LABEL_DELAY_SECS - 2, True)
+    history.add("MER_0001", now - LABEL_DELAY_SECS - 1, False)
+    history.add("MER_0001", now - 60, True)  # happened, but nobody knows it is fraud yet
+    history.add("MER_0001", now + 60, True)  # has not happened
+    app.state.merchant_history = history
+    assert _served_merchant_rate(client, valid_payload) == 0.5
+
+
+def test_predict_unknown_merchant_uses_the_training_default(client, valid_payload):
+    """Training sees 0.0 for a merchant with no labels, so serving must send the same."""
+    assert _served_merchant_rate(client, {**valid_payload, "merchant_id": "UNKNOWN"}) == 0.0
 
 
 # ── Feature order test ────────────────────────────────────────────────────────
@@ -435,11 +441,9 @@ def test_shadow_agreement_rate_100_percent_same_model(client, valid_payload):
 # ── Merchant cache tests ───────────────────────────────────────────────────────
 
 
-def test_load_merchant_cache_returns_empty_on_db_failure():
-    with patch("db.session.get_engine", side_effect=Exception("db down")):
-        cache, rate = _load_merchant_cache()
-    assert cache == {}
-    assert rate == pytest.approx(0.00172)
+def test_load_merchant_history_is_empty_on_db_failure():
+    with patch("features.merchant_history.get_engine", side_effect=Exception("db down")):
+        assert _load_merchant_history().rate("MER_0001", 1e12) == 0.0
 
 
 def test_risk_level_thresholds():

@@ -262,9 +262,8 @@ def test_single_prior_transaction_no_std_crash(harness):
     _assert_risk(resp, {LOW})
 
 
-def test_unknown_merchant_uses_global_rate(harness):
-    """A merchant absent from the merchant_features cache must fall back to the
-    global mean fraud rate without crashing."""
+def test_unknown_merchant_scores_normally(harness):
+    """A merchant with no labelled history gets the training default, not a penalty."""
     card = harness.card_id("unknown_merchant")
     resp = harness.predict(
         card, amount=60.0, credit_limit=5000.0, merchant_id="MERCHANT_NOT_IN_CACHE_ZZZ"

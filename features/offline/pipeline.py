@@ -23,7 +23,6 @@ from sqlalchemy import text
 from config.settings import settings
 from db.session import get_engine
 from features.feature_definitions import (
-    DEFAULT_MERCHANT_FRAUD_RATE,
     DEFAULT_TIME_SINCE_LAST_TX,
     FEATURE_NAMES,
     WINDOW_1H_SECS,
@@ -33,6 +32,7 @@ from features.feature_definitions import (
     compute_card_rolling_features,
     compute_std,
 )
+from features.merchant_history import MerchantFraudHistory
 
 logger = logging.getLogger(__name__)
 
@@ -49,18 +49,6 @@ _LOAD_QUERY = text("""
     JOIN cards c ON t.card_id = c.card_id
     ORDER BY t.timestamp ASC, t.transaction_id ASC
 """)
-
-_MERCHANT_STATS_QUERY = text("""
-    SELECT merchant_id, fraud_rate::double precision
-    FROM merchant_features
-""")
-
-
-def _load_merchant_fraud_rates(database_url: str | None) -> dict[str, float]:
-    engine = get_engine(database_url)
-    with engine.connect() as conn:
-        rows = conn.execute(_MERCHANT_STATS_QUERY).fetchall()
-    return {row[0]: float(row[1]) for row in rows}
 
 
 def run_offline_pipeline(
@@ -84,9 +72,6 @@ def run_offline_pipeline(
 
     n = len(rows)
     logger.info("Loaded %d transactions. Computing features…", n)
-
-    merchant_fraud_rates = _load_merchant_fraud_rates(database_url)
-    logger.info("Loaded fraud rates for %d merchants.", len(merchant_fraud_rates))
 
     # ── Output accumulators ──────────────────────────────────────────────────
     out_txn_ids:          list[str]   = [""] * n
@@ -120,6 +105,7 @@ def run_offline_pipeline(
     card_amt: dict[str, list[float]] = {}
     # merchant_id → timestamps_list  (only count needed for merchants)
     merch_ts: dict[str, list[float]] = {}
+    merchant_history = MerchantFraudHistory()
 
     LOG_EVERY = 50_000
 
@@ -192,7 +178,7 @@ def run_offline_pipeline(
         out_7d_z_score[i] = deviation_7d["amount_7d_z_score"]
 
         # ── Merchant features ────────────────────────────────────────────────
-        out_merch_fraud_rate[i] = merchant_fraud_rates.get(merch_id, DEFAULT_MERCHANT_FRAUD_RATE)
+        out_merch_fraud_rate[i] = merchant_history.rate(merch_id, ts_epoch)
 
         lo_24h = bisect_left(m_ts, ts_epoch - WINDOW_24H_SECS)
         out_merch_count_24h[i] = len(m_ts) - lo_24h
@@ -201,6 +187,7 @@ def run_offline_pipeline(
         c_ts.append(ts_epoch)
         c_amt.append(amount)
         m_ts.append(ts_epoch)
+        merchant_history.add(merch_id, ts_epoch, is_fraud)
 
         if (i + 1) % LOG_EVERY == 0:
             logger.info("  Processed %d / %d rows (%.0f%%)", i + 1, n, 100 * (i + 1) / n)

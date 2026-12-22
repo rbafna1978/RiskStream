@@ -24,7 +24,6 @@ from sqlalchemy import text
 from config.settings import settings
 from db.session import get_engine
 from features.feature_definitions import (
-    DEFAULT_MERCHANT_FRAUD_RATE,
     DEFAULT_TIME_SINCE_LAST_TX,
     FEATURE_NAMES,
     WINDOW_24H_SECS,
@@ -32,6 +31,7 @@ from features.feature_definitions import (
     compute_behavioral_deviation_features,
     compute_card_rolling_features,
 )
+from features.merchant_history import load_merchant_history
 from monitoring.drift.baseline import load_baseline
 from monitoring.drift.psi import BINARY_FEATURES, PSI_MODERATE_DRIFT, classify_drift, compute_psi
 
@@ -52,10 +52,6 @@ _TX_QUERY = text("""
     ORDER BY t.timestamp ASC, t.transaction_id ASC
 """)
 
-_MERCHANT_FRAUD_QUERY = text("""
-    SELECT merchant_id, fraud_rate::double precision FROM merchant_features
-""")
-
 _INSERT_DRIFT_REPORT = text("""
     INSERT INTO drift_reports
         (run_id, feature_name, psi_score, drift_detected, bucket_count)
@@ -71,13 +67,6 @@ _INSERT_DRIFT_SUMMARY = text("""
         (:run_id, :total_features, :drifted_features, :max_psi_score,
          :retraining_triggered, :window_start, :window_end)
 """)
-
-
-def _load_merchant_fraud_rates() -> dict[str, float]:
-    engine = get_engine()
-    with engine.connect() as conn:
-        rows = conn.execute(_MERCHANT_FRAUD_QUERY).fetchall()
-    return {row[0]: float(row[1]) for row in rows}
 
 
 def _compute_features_for_window(
@@ -110,7 +99,7 @@ def _compute_features_for_window(
         "Loaded %d transactions (context+target, from %s).", len(rows), context_start.isoformat()
     )
 
-    merchant_fraud_rates = _load_merchant_fraud_rates()
+    merchant_history = load_merchant_history()
 
     window_start_epoch = window_start.timestamp()
 
@@ -159,7 +148,7 @@ def _compute_features_for_window(
         )
 
         # Merchant features
-        merchant_fraud_rate = merchant_fraud_rates.get(merch_id, DEFAULT_MERCHANT_FRAUD_RATE)
+        merchant_fraud_rate = merchant_history.rate(merch_id, ts_epoch)
         lo_24h = bisect.bisect_left(m_ts, ts_epoch - WINDOW_24H_SECS)
         merchant_tx_count_24h = float(len(m_ts) - lo_24h)
 

@@ -108,11 +108,15 @@ def live_client():
     from fastapi.testclient import TestClient
 
     from api.main import app
+    from features.merchant_history import MerchantFraudHistory
 
     with TestClient(app) as client:
         # The test database has no merchant history. Pin the rate the scenarios were
         # written against: MER_0001 in the committed training data (1 fraud / 780 txns).
-        client.app.state.merchant_cache = {"MER_0001": 0.001282}
+        history = MerchantFraudHistory()
+        for n in range(780):
+            history.add("MER_0001", float(n), n == 0)
+        client.app.state.merchant_history = history
         yield client
 
 

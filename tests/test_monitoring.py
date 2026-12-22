@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
+from features.merchant_history import MerchantFraudHistory
 from monitoring.drift.psi import (
     PSI_MODERATE_DRIFT,
     PSI_NO_DRIFT,
@@ -145,6 +146,15 @@ class TestBaselineRoundtrip:
         for name in FEATURE_NAMES:
             assert name in baseline, f"Feature {name} missing from baseline"
 
+    def test_baseline_uses_only_the_newest_rows(self, tmp_path):
+        """The merchant rate starts at 0 for everyone. Early rows would look like drift."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from features.feature_definitions import FEATURE_NAMES
+        path = os.path.join(str(tmp_path), "ordered.parquet")
+        pq.write_table(pa.table({name: np.arange(1000.0) for name in FEATURE_NAMES}), path)
+        assert build_baseline(path)["merchant_fraud_rate_historical"]["min"] == 800.0
+
     def test_build_with_iso_forest_includes_anomaly_score(self, tmp_path):
         parquet_path = self._make_fake_parquet(str(tmp_path))
         mock_iso = MagicMock()
@@ -245,7 +255,7 @@ class TestDetectorSummaryStructure:
         with (
             patch("monitoring.drift.detector.load_baseline", return_value=fake_baseline),
             patch("monitoring.drift.detector.get_engine", return_value=mock_engine),
-            patch("monitoring.drift.detector._load_merchant_fraud_rates", return_value={}),
+            patch("monitoring.drift.detector.load_merchant_history", return_value=MerchantFraudHistory()),
             patch("monitoring.drift.detector._write_results"),
             # Unpatched, this trains and registers a real model on every test run.
             patch("monitoring.alerts.handler.trigger_retraining") as retrain,
@@ -288,7 +298,7 @@ class TestDetectorSummaryStructure:
         with (
             patch("monitoring.drift.detector.load_baseline", return_value=fake_baseline),
             patch("monitoring.drift.detector.get_engine", return_value=mock_engine),
-            patch("monitoring.drift.detector._load_merchant_fraud_rates", return_value={}),
+            patch("monitoring.drift.detector.load_merchant_history", return_value=MerchantFraudHistory()),
             patch("monitoring.drift.detector._write_results"),
             # Unpatched, this trains and registers a real model on every test run.
             patch("monitoring.alerts.handler.trigger_retraining") as retrain,
@@ -317,7 +327,7 @@ class TestDetectorSummaryStructure:
         with (
             patch("monitoring.drift.detector.load_baseline", return_value=fake_baseline),
             patch("monitoring.drift.detector.get_engine", return_value=mock_engine),
-            patch("monitoring.drift.detector._load_merchant_fraud_rates", return_value={}),
+            patch("monitoring.drift.detector.load_merchant_history", return_value=MerchantFraudHistory()),
         ):
             result = run_drift_detection(window_hours=1)
 
